@@ -32,31 +32,75 @@ The server implements the following MCP operations:
 
 ### Loop Operations
 - `create_loop`: Create a new immutable musical loop with specified notes
+  - Parameters:
+    - `instrument`: string
+    - `length`: number
+    - `notes`: array of note objects with:
+      - `pitch`: number or string
+      - `velocity`: number (0-127)
+      - `startTime`: number
+      - `duration`: number
 
 ### Scene Operations
-- `create_scene`: Create a new scene (collection of loops)
-- `update_scene`: Update an existing scene
-- `delete_scene`: Delete a scene
+- `create_scene`: Create a new scene containing a set of loops
+  - Parameters:
+    - `name`: string
+    - `loopIds`: array of string
+- `update_scene`: Update an existing scene's name or loop collection
+  - Parameters:
+    - `sceneId`: string
+    - `name`: string (optional)
+    - `loopIds`: array of string (optional)
+- `delete_scene`: Delete a scene by its ID
+  - Parameters:
+    - `sceneId`: string
 
 ### Arrangement Operations
-- `create_arrangement`: Create a new arrangement (sequence of scenes/loops)
-- `update_arrangement`: Update an existing arrangement
-- `delete_arrangement`: Delete an arrangement
+- `create_arrangement`: Create a new arrangement with a sequence of scenes or loops
+  - Parameters:
+    - `name`: string
+    - `steps`: array of step objects with:
+      - `targetType`: 'scene' | 'loop'
+      - `targetId`: string
+      - `repetitions`: number
+- `update_arrangement`: Update an existing arrangement's name or step sequence
+  - Parameters:
+    - `arrangementId`: string
+    - `name`: string (optional)
+    - `steps`: array of step objects (optional)
+- `delete_arrangement`: Delete an arrangement by its ID
+  - Parameters:
+    - `arrangementId`: string
 
 ### Global Settings
-- `set_swing`: Set global swing parameters
+- `set_swing`: Set global swing settings
+  - Parameters:
+    - `swingAmount`: number (0-1)
+    - `swingSubdivision`: '8th_notes'
 - `set_time_signature`: Set the global time signature
+  - Parameters:
+    - `numerator`: positive number
+    - `denominator`: positive number
 - `set_tempo`: Set the global tempo in BPM
+  - Parameters:
+    - `bpm`: positive number
 
 ### State Management
-- `get_full_state`: Retrieve the entire current state
+- `get_full_state`: Retrieve the complete state of the sequencer including all loops, scenes, arrangements, and global settings
+  - Returns:
+    - `loops`: array of loop objects
+    - `scenes`: array of scene objects
+    - `arrangements`: array of arrangement objects
+    - `swing`: swing settings
+    - `timeSignature`: time signature settings
+    - `tempo`: tempo settings
 
 ## Example MCP Request
 
 ```json
 {
   "mcp_version": "0.1.0",
-  "mcp_operation": "music_sequencer.create_loop",
+  "mcp_operation": "create_loop",
   "mcp_params": {
     "instrument": "drums",
     "length": 384,  // 4 bars at 96 PPQN
@@ -66,6 +110,43 @@ The server implements the following MCP operations:
         "velocity": 100,
         "startTime": 0,
         "duration": 96
+      }
+    ]
+  }
+}
+```
+
+## Example Scene Creation
+
+```json
+{
+  "mcp_version": "0.1.0",
+  "mcp_operation": "create_scene",
+  "mcp_params": {
+    "name": "Verse",
+    "loopIds": ["loop1", "loop2"]
+  }
+}
+```
+
+## Example Arrangement Creation
+
+```json
+{
+  "mcp_version": "0.1.0",
+  "mcp_operation": "create_arrangement",
+  "mcp_params": {
+    "name": "Full Song",
+    "steps": [
+      {
+        "targetType": "scene",
+        "targetId": "verse1",
+        "repetitions": 2
+      },
+      {
+        "targetType": "loop",
+        "targetId": "bridge",
+        "repetitions": 1
       }
     ]
   }

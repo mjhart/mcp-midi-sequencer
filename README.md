@@ -42,7 +42,7 @@ Step 3 is only needed if Live has clips, a metronome or synced effects that shou
 
 ## Jamming along
 
-Open http://localhost:8081 while the server runs. Play, stop and set the tempo there, or press the space bar to play and stop. The page shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. Pick what plays from the menu, and turn off any part you want to play yourself.
+Open http://localhost:8081 while the server runs. Play, stop and set the tempo there, or press the space bar to play and stop. The page shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. The menu shows what is in each scene: its length, key, chords, and each instrument's MIDI channel and notes. Pick what plays there, and turn off any part you want to play yourself.
 
 Chords and the key come from the `chords` and `key` saved with each scene.
 

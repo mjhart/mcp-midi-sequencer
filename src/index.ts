@@ -5,6 +5,7 @@ import { ClockedPlayer } from "./services/ClockedPlayer.js";
 import { MidiPort } from "./services/MidiPort.js";
 import { TargetType, buildTimeline, ticksPerBar } from "./services/timeline.js";
 import { buildSongView } from "./services/songView.js";
+import { buildLibrary } from "./services/library.js";
 import { Listener, PositionPoint } from "./listen/listen.js";
 import { SavedSong, SongFile } from "./services/SongFile.js";
 import * as describe from "./describe.js";
@@ -535,13 +536,7 @@ const broadcast = (event: string, data: unknown) => {
   for (const res of listeners) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 };
 const getSong = () => ({ ...player.getSongs(), channels: player.getStatus().channels, position: player.getJamPosition(), take: listener.getTake() });
-const getLibrary = () => {
-  const { arrangements, scenes } = musicSequencer.getFullState();
-  return [
-    ...arrangements.map((a) => ({ targetType: 'arrangement', targetId: a.arrangementId, name: a.name })),
-    ...scenes.map((s) => ({ targetType: 'scene', targetId: s.sceneId, name: s.name }))
-  ];
-};
+const getLibrary = () => buildLibrary(musicSequencer.getFullState());
 let lastLibrary = '[]';
 const sendLibrary = () => {
   const library = getLibrary();

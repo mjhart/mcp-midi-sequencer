@@ -162,6 +162,69 @@ function drawChart(view, sectionIndex, bar) {
   });
 }
 
+const channelOf = (instrument) => song.channels.find((c) => c.instrument === instrument)?.channel;
+const channelText = (instrument) => (channelOf(instrument) ? `ch ${channelOf(instrument)}` : '');
+// The same order everywhere, so scenes are easy to compare.
+const byChannel = (a, b) => (channelOf(a) ?? 99) - (channelOf(b) ?? 99);
+
+/** A part's notes, higher pitches nearer the top, with a line at each bar. */
+function drawNotes({ notes }, { length, bars }) {
+  const pitches = notes.map(([, , pitch]) => pitch);
+  const [low, high] = [Math.min(...pitches), Math.max(...pitches)];
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${length} 100`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.setProperty('--bars', bars);
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', notes.map(([start, ticks, pitch]) => {
+    const y = high === low ? 42 : ((high - pitch) / (high - low)) * 84;
+    return `M${start} ${y}h${Math.max(ticks - length / 400, length / 400)}v16H${start}z`;
+  }).join(''));
+  svg.append(path);
+  return svg;
+}
+
+function drawLibrary() {
+  const entry = (item) => {
+    const choose = el('button', {
+      type: 'button',
+      textContent: item.name,
+      onclick: () => {
+        $('library').hidePopover();
+        send('/api/cue', { targetType: item.targetType, targetId: item.targetId });
+      }
+    });
+    choose.dataset.id = item.targetId;
+    const size = `${item.bars} ${item.bars === 1 ? 'bar' : 'bars'}`;
+    const about = el('div', { className: 'about' }, el('h3', {}, choose), el('p', { textContent: item.key ? `${size} in ${item.key}` : size }));
+    if (item.chords?.length) {
+      about.append(el('p', { className: 'chords' }, ...item.chords.flatMap((symbol) => {
+        const { root, rest } = splitSymbol(symbol);
+        return [el('span', { textContent: root + rest }), ' '];
+      })));
+    }
+    const parts = el('ul', { className: 'contents' });
+    if (item.steps) {
+      const steps = item.steps.map((s) => (s.repetitions > 1 ? `${s.name} ×${s.repetitions}` : s.name));
+      about.append(el('p', { textContent: steps.join(', then ') }));
+      parts.append(...[...item.instruments].sort(byChannel).map((i) => el('li', {}, partLabel(i))));
+    } else {
+      parts.classList.add('lanes');
+      parts.append(...[...item.parts].sort((a, b) => byChannel(a.instrument, b.instrument)).map((part) => el('li', {}, partLabel(part.instrument), drawNotes(part, item))));
+    }
+    if (!parts.childElementCount) parts.append(el('li', { textContent: 'No loops in this yet' }));
+    return el('li', { className: 'item' }, about, parts);
+  };
+  const partLabel = (instrument) =>
+    el('span', { className: 'part' }, el('span', { className: 'name', textContent: instrument }), ' ', el('span', { className: 'channel', textContent: channelText(instrument) }));
+  const group = (title, type) => {
+    const items = library.filter((i) => i.targetType === type);
+    return items.length ? [el('h2', { textContent: title }), el('ul', { className: 'items' }, ...items.map(entry))] : [];
+  };
+  $('library').replaceChildren(...group('Arrangements', 'arrangement'), ...group('Scenes', 'scene'));
+}
+
 function takeMessage(tick) {
   const { take } = song;
   if (!take) return '';
@@ -194,17 +257,18 @@ function draw() {
 
   const selected = song.next ?? song.current ?? (recording ? song.take.song : null);
   once('picker', [library, recording, running, selected?.targetType, selected?.targetId, selected?.title], () => {
-    const options = library.map((item, i) => el('option', { value: i, textContent: item.name || 'Untitled' }));
-    const index = library.findIndex((i) => i.targetType === selected?.targetType && i.targetId === selected?.targetId);
-    if (index < 0) {
-      const text = selected ? selected.title : library.length ? 'Choose something to play' : 'Nothing to play yet';
-      options.unshift(el('option', { value: '', textContent: text, disabled: true }));
-    }
-    $('picker').replaceChildren(...options);
-    $('picker').value = index < 0 ? '' : String(index);
-    $('picker').disabled = recording;
+    $('picker').textContent = selected ? selected.title : library.length ? 'Choose something to play' : 'Nothing to play yet';
+    $('picker').disabled = recording || library.length === 0;
+    if ($('picker').disabled) $('library').hidePopover();
     $('play').disabled = !selected;
     $('play').textContent = recording ? 'Cancel recording' : running ? 'Stop' : 'Play';
+  });
+  once('library', [library, song.channels.map((c) => [c.instrument, c.channel])], drawLibrary);
+  once('selected', [drawn.library, selected?.targetId], () => {
+    for (const button of $('library').querySelectorAll('button')) {
+      if (button.dataset.id === selected?.targetId) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    }
   });
   once('parts', [view?.instruments, song.channels], () => {
     const parts = song.channels.filter((c) => view?.instruments.includes(c.instrument));
@@ -302,16 +366,19 @@ async function keepAwake(wanted) {
   }
 }
 
-$('picker').addEventListener('change', (e) => {
-  const { targetType, targetId } = library[e.target.value];
-  send('/api/cue', { targetType, targetId });
+$('library').addEventListener('beforetoggle', () => {
+  const { bottom } = $('picker').getBoundingClientRect();
+  $('library').style.setProperty('--top', `${Math.max(0, bottom) + 8}px`);
+});
+$('library').addEventListener('toggle', (e) => {
+  if (e.newState === 'open') $('library').querySelector('[aria-current]')?.closest('li').scrollIntoView({ block: 'nearest' });
 });
 
 const togglePlay = () => send(song.position?.running || song.take?.stage === 'recording' ? '/api/stop' : '/api/start', {});
 $('play').addEventListener('click', togglePlay);
 document.addEventListener('keydown', (e) => {
   // Space plays and stops, unless it is already doing something to the focused control.
-  if (e.code !== 'Space' || e.repeat || e.target.closest('button, select, input') || $('play').disabled) return;
+  if (e.code !== 'Space' || e.repeat || e.target.closest('button, input') || $('play').disabled) return;
   e.preventDefault();
   togglePlay();
 });

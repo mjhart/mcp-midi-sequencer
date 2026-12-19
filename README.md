@@ -33,7 +33,7 @@ On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer".
 1. Start the server.
 2. In Live, open Settings > Link, Tempo & MIDI. Under MIDI Ports, turn on **Track** and **Sync** for the "MCP Sequencer" input.
 3. Turn off **Link** if it is on, then turn on **EXT** at the left of Live's control bar. Live's own play button and tempo do nothing while EXT is on.
-4. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, listed in the `play` result.
+4. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, given in the `create_loop` result. Reuse a name exactly to keep using its channel.
 5. Call `play`, or press Play on the web page.
 
 Step 3 is only needed if Live has clips, a metronome or synced effects that should keep time with the sequencer. Notes play either way. C4 is MIDI note 60, which Live shows as C3.
@@ -46,7 +46,7 @@ Chords and the key come from the `chords` and `key` saved with each scene.
 
 ## Letting Claude listen
 
-The `listen` tool plays part of the song once, records Ableton's output while it does, then stops the sequencer. It describes what it heard: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
+The `listen` tool plays part of the song once, records Ableton's output while it does, then stops the sequencer. It describes what it heard: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. After the music, each instrument plays its opening alone for about 2 seconds, so the report can say how loud each one is and whether any is silent. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
 
 ```bash
 npm run build:native
@@ -57,6 +57,8 @@ The first time it records, macOS may ask to let "MCP Sequencer capture" record a
 ## Saved songs
 
 Everything you make is saved to `data/song.json` after each change and loaded again when the server starts, including the MIDI channels, muted parts and what was ready to play. Set `SONG_FILE` to use another file.
+
+To try the server without making sound, set `MIDI_PORT_NAME=off`.
 
 ## MCP Operations
 
@@ -72,6 +74,13 @@ The server implements the following MCP operations:
       - `velocity`: number (0-127)
       - `startTime`: number
       - `duration`: number
+  - Returns the loop's ID, MIDI channel and size, without its notes
+- `get_loop`: Retrieve one loop with its notes
+  - Parameters:
+    - `loopId`: string
+- `delete_loop`: Delete a loop that no scene or arrangement uses. Its MIDI channel becomes free if no other loop has the same instrument
+  - Parameters:
+    - `loopId`: string
 
 ### Scene Operations
 - `create_scene`: Create a new scene containing a set of loops
@@ -135,9 +144,9 @@ The server implements the following MCP operations:
     - `bars`: number from 1 to 16 (optional; 8 by default)
 
 ### State Management
-- `get_full_state`: Retrieve the complete state of the sequencer including all loops, scenes, arrangements, and global settings
+- `get_full_state`: Retrieve an overview of the sequencer: all loops (without their notes), scenes, arrangements, and global settings
   - Returns:
-    - `loops`: array of loop objects
+    - `loops`: array of `{ loopId, instrument, channel, length, noteCount }`
     - `scenes`: array of scene objects
     - `arrangements`: array of arrangement objects
     - `swing`: swing settings

@@ -7,6 +7,8 @@ import { TargetType, buildTimeline, ticksPerBar } from "./services/timeline.js";
 import { buildSongView } from "./services/songView.js";
 import { Listener, PositionPoint } from "./listen/listen.js";
 import { SavedSong, SongFile } from "./services/SongFile.js";
+import * as describe from "./describe.js";
+import { Loop } from "./types.js";
 import { z } from "zod";
 import express, { Request, Response } from 'express';
 import path from 'path';
@@ -60,6 +62,33 @@ const setTempo = (bpm: number) => {
   return tempo;
 };
 
+/** Saves a loop and gives its instrument a MIDI channel, so its channel is known before it is played. */
+const createLoop = (params: Omit<Loop, 'loopId'>) => {
+  const loop = musicSequencer.createLoop(params);
+  try {
+    player.reserveChannel(loop.instrument);
+  } catch (error) {
+    musicSequencer.deleteLoop(loop.loopId);
+    throw error;
+  }
+  return loop;
+};
+
+/** Deletes a loop, and frees its instrument's channel if no other loop uses it. */
+const deleteLoop = (loopId: string) => {
+  const { instrument } = musicSequencer.getLoop(loopId);
+  if (listener.isPlaying()) throw new Error("Claude is recording. Wait for it to finish, or stop it first");
+  const { status, targetId } = player.getStatus();
+  if (targetId === loopId && status !== 'ready') throw new Error("That loop is playing. Stop it first");
+  const result = musicSequencer.deleteLoop(loopId);
+  if (targetId === loopId) player.clear();
+  const same = (name: string) => name.trim().toLowerCase() === instrument.trim().toLowerCase();
+  if (!musicSequencer.getFullState().loops.some((l) => same(l.instrument))) player.releaseChannel(instrument);
+  return result;
+};
+
+const channelOf = (instrument: string) => player.getChannel(instrument);
+
 const stop = () => {
   listener.cancel();
   return player.stop();
@@ -84,17 +113,19 @@ const getServer = () => {
   });
 
   const CreateLoopParamsSchema = z.object({
-    instrument: z.string(),
+    instrument: z.string().trim().min(1).describe("Such as piano, synth bass or drums. Reuse an existing instrument's exact name to share its MIDI channel and sound; any other name takes the first free channel, which may have no instrument in Ableton."),
     length: z.number(),
     notes: z.array(NoteSchema)
   });
 
-  const LoopSchema = z.object({
+  const LoopSummarySchema = z.object({
     loopId: z.string(),
     instrument: z.string(),
+    channel: z.number().nullable(), // null until it is first played, for loops from older saved songs
     length: z.number(),
-    notes: z.array(NoteSchema)
+    noteCount: z.number()
   });
+  const LoopSchema = LoopSummarySchema.extend({ notes: z.array(NoteSchema) });
 
   // Scene schemas
   const ChordsSchema = z.array(z.object({
@@ -193,7 +224,7 @@ const getServer = () => {
 
   // Full state schema
   const FullStateSchema = z.object({
-    loops: z.array(LoopSchema),
+    loops: z.array(LoopSummarySchema),
     scenes: z.array(SceneSchema),
     arrangements: z.array(ArrangementSchema),
     swing: SwingSettingsSchema,
@@ -202,30 +233,61 @@ const getServer = () => {
     playback: PlaybackStatusSchema
   });
 
+  // Some clients show only the text and others only the structured content, so each must be enough to carry on with.
+  const reply = (text: string, structured: object) => ({
+    content: [{ type: "text" as const, text }],
+    structuredContent: { ...structured } as { [x: string]: unknown }
+  });
+  const barLength = () => ticksPerBar(musicSequencer.getFullState().timeSignature);
+
   // Tool definitions
   server.registerTool(
     "create_loop",
     {
-      description: "Creates a new immutable musical loop with specified notes. All notes must be within the loop's length. Times are in ticks, 96 per quarter note, so a 4/4 bar is 384. Pitch is a MIDI number or a note name, where C4 is 60. Each instrument name plays on its own MIDI channel.",
+      description: "Creates a new immutable musical loop with specified notes. All notes must be within the loop's length. Times are in ticks, 96 per quarter note, so a 4/4 bar is 384. Pitch is a MIDI number or a note name, where C4 is 60. Each instrument name plays on its own MIDI channel, so check get_full_state for the names already in use. Returns the loopId, which create_scene, play and listen need, and the channel.",
       inputSchema: CreateLoopParamsSchema.shape,
-      outputSchema: LoopSchema.shape
+      outputSchema: LoopSummarySchema.shape
     },
     async (params) => {
-      const loop = musicSequencer.createLoop(params);
-      return { content: [{ type: "text", text: "Loop created successfully" }], structuredContent: loop as unknown as { [x: string]: unknown } };
+      const summary = describe.summarizeLoop(createLoop(params), channelOf);
+      return reply(`Created ${describe.loopLine(summary, barLength())}`, summary);
     }
+  );
+
+  server.registerTool(
+    "get_loop",
+    {
+      description: "Retrieves one loop with all its notes, in the form create_loop takes.",
+      inputSchema: { loopId: z.string() },
+      outputSchema: LoopSchema.shape
+    },
+    async ({ loopId }) => {
+      const loop = musicSequencer.getLoop(loopId);
+      const summary = describe.summarizeLoop(loop, channelOf);
+      return reply(`${describe.loopLine(summary, barLength())}\nnotes: ${JSON.stringify(loop.notes)}`, { ...summary, notes: loop.notes });
+    }
+  );
+
+  server.registerTool(
+    "delete_loop",
+    {
+      description: "Deletes a loop by its ID. Loops can't be edited, so use this to tidy up one you have replaced. A loop that a scene or arrangement still uses can't be deleted; take it out of there first. If no other loop uses its instrument name, its MIDI channel becomes free.",
+      inputSchema: { loopId: z.string() },
+      outputSchema: { loopId: z.string(), status: z.literal('deleted') }
+    },
+    async ({ loopId }) => reply(`Deleted loop ${loopId}`, deleteLoop(loopId))
   );
 
   server.registerTool(
     "create_scene",
     {
-      description: "Creates a new scene containing a set of loops.",
+      description: "Creates a new scene: a set of loops that play together, each repeating to fill the longest. Takes the loopIds from create_loop, and returns the sceneId that play, listen and create_arrangement need.",
       inputSchema: CreateSceneParamsSchema.shape,
       outputSchema: SceneSchema.shape
     },
     async (params) => {
       const scene = musicSequencer.createScene(params as any);
-      return { content: [{ type: "text", text: "Scene created successfully" }], structuredContent: scene as unknown as { [x: string]: unknown } };
+      return reply(`Created ${describe.sceneLine(scene, musicSequencer.getFullState(), barLength())}`, scene);
     }
   );
 
@@ -238,7 +300,7 @@ const getServer = () => {
     },
     async (params) => {
       const scene = musicSequencer.updateScene(params as any);
-      return { content: [{ type: "text", text: "Scene updated successfully" }], structuredContent: scene as unknown as { [x: string]: unknown } };
+      return reply(`Updated ${describe.sceneLine(scene, musicSequencer.getFullState(), barLength())}`, scene);
     }
   );
 
@@ -251,20 +313,20 @@ const getServer = () => {
     },
     async (params) => {
       const result = musicSequencer.deleteScene(params.sceneId);
-      return { content: [{ type: "text", text: "Scene deleted successfully" }], structuredContent: result as unknown as { [x: string]: unknown } };
+      return reply(`Deleted scene ${result.sceneId}`, result);
     }
   );
 
   server.registerTool(
     "create_arrangement",
     {
-      description: "Creates a new arrangement with a sequence of scenes or loops.",
+      description: "Creates a new arrangement: scenes or loops played one after another. Returns the arrangementId that play and listen need.",
       inputSchema: CreateArrangementParamsSchema.shape,
       outputSchema: ArrangementSchema.shape
     },
     async (params) => {
       const arrangement = musicSequencer.createArrangement(params as any);
-      return { content: [{ type: "text", text: "Arrangement created successfully" }], structuredContent: arrangement as unknown as { [x: string]: unknown } };
+      return reply(`Created ${describe.arrangementLine(arrangement, musicSequencer.getFullState())}`, arrangement);
     }
   );
 
@@ -277,7 +339,7 @@ const getServer = () => {
     },
     async (params) => {
       const arrangement = musicSequencer.updateArrangement(params as any);
-      return { content: [{ type: "text", text: "Arrangement updated successfully" }], structuredContent: arrangement as unknown as { [x: string]: unknown } };
+      return reply(`Updated ${describe.arrangementLine(arrangement, musicSequencer.getFullState())}`, arrangement);
     }
   );
 
@@ -290,7 +352,7 @@ const getServer = () => {
     },
     async (params) => {
       const result = musicSequencer.deleteArrangement(params.arrangementId);
-      return { content: [{ type: "text", text: "Arrangement deleted successfully" }], structuredContent: result as unknown as { [x: string]: unknown } };
+      return reply(`Deleted arrangement ${result.arrangementId}`, result);
     }
   );
 
@@ -303,7 +365,7 @@ const getServer = () => {
     },
     async (params) => {
       const swing = musicSequencer.setSwing(params as any);
-      return { content: [{ type: "text", text: "Swing settings updated successfully" }], structuredContent: swing as unknown as { [x: string]: unknown } };
+      return reply(`Swing is now ${swing.swingAmount} on ${swing.swingSubdivision}`, swing);
     }
   );
 
@@ -316,7 +378,7 @@ const getServer = () => {
     },
     async (params) => {
       const timeSignature = musicSequencer.setTimeSignature(params as any);
-      return { content: [{ type: "text", text: "Time signature updated successfully" }], structuredContent: timeSignature as unknown as { [x: string]: unknown } };
+      return reply(`Time signature is now ${timeSignature.numerator}/${timeSignature.denominator}`, timeSignature);
     }
   );
 
@@ -329,34 +391,35 @@ const getServer = () => {
     },
     async (params) => {
       const tempo = setTempo(params.bpm);
-      return { content: [{ type: "text", text: "Tempo updated successfully" }], structuredContent: tempo as unknown as { [x: string]: unknown } };
+      return reply(`Tempo is now ${tempo.bpm} BPM`, tempo);
     }
   );
 
   server.registerTool(
     "get_full_state",
     {
-      description: "Retrieves the complete state of the sequencer including all loops, scenes, arrangements, global settings, and playback status.",
+      description: "Retrieves an overview of the sequencer: every loop, scene and arrangement with its ID, the instrument names and their MIDI channels, tempo and other settings, and playback status. Call it first, to see what is already there. It leaves out the loops' notes; get_loop has those.",
       inputSchema: z.object({}).shape,
       outputSchema: FullStateSchema.shape
     },
     async () => {
-      const state = getState();
-      return { content: [{ type: "text", text: "Full state retrieved" }], structuredContent: state as unknown as { [x: string]: unknown } };
+      const full = getState();
+      const state = { ...full, loops: full.loops.map((l) => describe.summarizeLoop(l, channelOf)) };
+      return reply(describe.stateText(state), state);
     }
   );
 
   server.registerTool(
     "play",
     {
-      description: "Plays a loop, scene or arrangement to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
+      description: "Plays a loop, scene or arrangement for the user to hear. To check your own work, call listen instead, without play before it: it plays the music itself and reports back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
       inputSchema: PlayParamsSchema.shape,
       outputSchema: PlaybackStatusSchema.shape
     },
     async ({ targetType, targetId, loop }) => {
       cue(targetType, targetId, loop);
       const playback = player.start();
-      return { content: [{ type: "text", text: `Playback status: ${playback.status}` }], structuredContent: { ...playback } };
+      return reply(describe.playbackText(playback, musicSequencer.getFullState()), playback);
     }
   );
 
@@ -368,7 +431,8 @@ const getServer = () => {
       outputSchema: PlaybackStatusSchema.shape
     },
     async () => {
-      return { content: [{ type: "text", text: "Playback stopped" }], structuredContent: { ...stop() } };
+      const playback = stop();
+      return reply(describe.playbackText(playback, musicSequencer.getFullState()), playback);
     }
   );
 
@@ -376,11 +440,11 @@ const getServer = () => {
   server.registerTool(
     "listen",
     {
-      description: "Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer. Reports how it sounds: loudness, clipping, stereo, frequency balance, each bar's level and pitches, and whether the notes sent can be heard, plus a spectrogram image. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than the music. The web page shows that it is recording.",
+      description: "Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer. Reports how it sounds: loudness, clipping, stereo, frequency balance, and each bar's level and pitches, plus a spectrogram image. Then it plays a moment of each instrument alone, about 2 seconds each, and reports its level, so it can tell you which instruments are silent or buried. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than it plays for. The web page shows that it is recording.",
       inputSchema: {
         targetType: z.enum(['loop', 'scene', 'arrangement']).optional().describe("What to play, with targetId. Defaults to what is playing or ready to play."),
         targetId: z.string().optional(),
-        bars: z.number().int().min(1).max(16).optional().describe("How many bars to play and record. Defaults to 8, or the whole of something shorter. Never more than 45 seconds.")
+        bars: z.number().int().min(1).max(16).optional().describe("How many bars to play and record. Defaults to 8, or the whole of something shorter. Cut short if that and the instruments alone would pass 45 seconds.")
       }
     },
     async ({ targetType, targetId, bars = 8 }, { signal }) => {

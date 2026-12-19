@@ -9,7 +9,7 @@ const SAVE_DELAY_MS = 300;
 
 export interface SavedSong extends FullState {
   version: 1;
-  instruments: string[]; // in MIDI channel order
+  instruments: string[]; // in MIDI channel order, with '' for a free channel
   muted: string[];
   ready: { targetType: TargetType; targetId: string; loop: boolean } | null;
 }

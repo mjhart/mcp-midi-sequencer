@@ -5,6 +5,7 @@ import { SongView } from './songView.js';
 const TICKS_PER_CLOCK = TICKS_PER_BEAT / CLOCKS_PER_BEAT;
 const TICKS_PER_UPDATE = TICKS_PER_BEAT / 4;
 
+const MIDI_CHANNELS = 16;
 const CLOCK = 0xf8;
 const START = 0xfa;
 const STOP = 0xfc;
@@ -74,7 +75,7 @@ export class ClockedPlayer {
 
   /** Takes over at the next bar if something is playing. Otherwise gets ready, for start() to play. */
   cue(request: PlayRequest): PlaybackStatus {
-    this.assignChannels(request.timeline);
+    this.assignChannels(request.timeline.notes.map((n) => n.instrument));
     if (this.running) {
       const bar = request.ticksPerBar;
       const nextBar = Math.ceil(this.position / bar) * bar;
@@ -111,14 +112,39 @@ export class ClockedPlayer {
     return { muted: [...this.muted], swing: this.swingAmount() };
   }
 
-  /** The instruments in channel order, so Ableton's tracks still match after a restart. */
+  /** The instruments in channel order, so Ableton's tracks still match after a restart. A free channel is ''. */
   getInstruments(): string[] {
-    return [...this.channels.keys()];
+    const names: string[] = [];
+    for (const [name, channel] of this.channels) names[channel] = name;
+    return Array.from(names, (name) => name ?? '');
   }
 
   restore(instruments: string[], muted: string[]): void {
-    for (const name of instruments.slice(0, 16)) this.channels.set(instrumentKey(name), this.channels.size);
+    instruments.slice(0, MIDI_CHANNELS).forEach((name, channel) => {
+      if (name) this.channels.set(instrumentKey(name), channel);
+    });
     for (const name of muted) this.muted.add(instrumentKey(name));
+  }
+
+  /** An instrument's MIDI channel, from 1 to 16, if it has one. */
+  getChannel(instrument: string): number | null {
+    const channel = this.channels.get(instrumentKey(instrument));
+    return channel === undefined ? null : channel + 1;
+  }
+
+  /** Gives an instrument the first free channel, unless it already has one. */
+  reserveChannel(instrument: string): void {
+    this.assignChannels([instrument]);
+    this.onUpdate('song');
+  }
+
+  /** Frees an instrument's channel, unless what is playing or ready needs it. */
+  releaseChannel(instrument: string): void {
+    const key = instrumentKey(instrument);
+    const needed = [this.current, this.next].some((p) => p?.timeline.notes.some((n) => instrumentKey(n.instrument) === key));
+    if (needed) return;
+    this.channels.delete(key);
+    this.onUpdate('song');
   }
 
   getJamPosition(): JamPosition {
@@ -179,7 +205,7 @@ export class ClockedPlayer {
         instrument,
         channel: channel + 1,
         muted: this.muted.has(instrument)
-      })),
+      })).sort((a, b) => a.channel - b.channel),
       bpm: this.bpm(),
       positionInBeats: this.position / TICKS_PER_BEAT
     };
@@ -298,12 +324,19 @@ export class ClockedPlayer {
     });
   }
 
-  private assignChannels(timeline: Timeline): void {
-    const added = new Set(timeline.notes.map((n) => instrumentKey(n.instrument)).filter((i) => !this.channels.has(i)));
-    if (this.channels.size + added.size > 16) {
-      throw new Error('MIDI has 16 channels, so at most 16 different instruments can be played');
+  private assignChannels(instruments: string[]): void {
+    const added = new Set(instruments.map(instrumentKey).filter((i) => !this.channels.has(i)));
+    if (this.channels.size + added.size > MIDI_CHANNELS) {
+      const taken = [...this.channels.keys()].join(', ');
+      throw new Error(`MIDI has 16 channels, so at most 16 different instruments can be used. Reuse one of these names, or delete the loops of one that is not needed: ${taken}`);
     }
-    for (const instrument of added) this.channels.set(instrument, this.channels.size);
+    const used = new Set(this.channels.values());
+    for (const instrument of added) {
+      let channel = 0;
+      while (used.has(channel)) channel++;
+      used.add(channel);
+      this.channels.set(instrument, channel);
+    }
   }
 }
 

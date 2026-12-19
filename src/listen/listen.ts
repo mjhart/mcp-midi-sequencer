@@ -9,13 +9,18 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { ClockedPlayer, PlayRequest } from '../services/ClockedPlayer.js';
 import { SongView } from '../services/songView.js';
 import { TICKS_PER_BEAT, Timeline, applySwing } from '../services/timeline.js';
-import type { Analysis, HeardBar, Recording, SentNote } from './analyze.js';
+import type { Analysis, HeardBar, PartSound, Recording, SentNote } from './analyze.js';
 
 const APP = fileURLToPath(new URL('../../native/build/MCP Sequencer capture.app', import.meta.url));
 const ABLETON = 'com.ableton.live';
 const MAX_SECONDS = 45; // MCP clients commonly give up on a tool after a minute
 const LEAD_SECONDS = 2; // for the capture app to open before the music starts
 const TAIL_SECONDS = 1; // for the last notes to ring out
+// After the music, each instrument plays its opening alone, so that a silent one can't hide behind the others.
+const SOLO_GAP_SECONDS = 1.3; // longer than the tail, so no solo is heard as part of the music
+const SOLO_PLAY_SECONDS = 1.2;
+const SOLO_SECONDS = 2; // with time to ring out
+const SOLO_BEFORE_SECONDS = 0.25; // what was still ringing just before
 const CANCELLED = 'Listening was cancelled';
 const DRUMS = /drum|perc|kit|kick|snare|hat|clap|cymbal/i;
 
@@ -63,6 +68,38 @@ export function firstBars<T extends { timeline: Timeline; view: SongView }>(song
   };
 }
 
+const sameName = (name: string) => name.trim().toLowerCase();
+
+/** The unmuted instruments in a timeline, in order of appearance. */
+const instrumentsIn = (timeline: Timeline, muted: string[]) =>
+  [...new Set(timeline.notes.map((n) => sameName(n.instrument)))].filter((name) => !muted.includes(name));
+
+export interface Solo {
+  instrument: string;
+  start: number; // ticks
+}
+
+/** Adds the opening of each unmuted instrument, alone, after the end of a timeline. */
+export function addSolos(timeline: Timeline, muted: string[], ticksPerSecond: number): { timeline: Timeline; solos: Solo[] } {
+  // Positions are reported every quarter of a beat, so solos start on one of those.
+  const step = TICKS_PER_BEAT / 4;
+  const ticks = (seconds: number) => Math.ceil((seconds * ticksPerSecond) / step) * step;
+  const notes = [...timeline.notes];
+  let at = Math.ceil(timeline.length / step) * step + ticks(SOLO_GAP_SECONDS);
+  const solos = instrumentsIn(timeline, muted).map((instrument) => {
+    const own = timeline.notes.filter((n) => sameName(n.instrument) === instrument);
+    const from = Math.floor(own[0].start / step) * step;
+    const until = from + ticks(SOLO_PLAY_SECONDS);
+    const start = at;
+    for (const n of own) {
+      if (n.start < until) notes.push({ ...n, start: n.start - from + start, end: Math.min(n.end, until) - from + start });
+    }
+    at += ticks(SOLO_SECONDS);
+    return { instrument, start };
+  });
+  return { timeline: { length: solos.length ? at : timeline.length, notes }, solos };
+}
+
 /** Plays part of a song once, records Ableton while it does, and describes what it sounds like. */
 export class Listener {
   private take: Take | null = null;
@@ -95,12 +132,16 @@ export class Listener {
     const signal = AbortSignal.any([this.controller.signal, clientGone]);
     const { bpm } = this.player.getStatus();
     const ticksPerSecond = (bpm * TICKS_PER_BEAT) / 60;
-    const mostBars = Math.max(1, Math.floor((MAX_SECONDS * ticksPerSecond) / song.ticksPerBar));
+    const { muted } = this.player.getFeel();
+    const wanted = firstBars(song, bars * song.ticksPerBar);
+    const soloSeconds = SOLO_GAP_SECONDS + SOLO_SECONDS * instrumentsIn(wanted.timeline, muted).length;
+    const mostBars = Math.max(1, Math.floor(((MAX_SECONDS - soloSeconds) * ticksPerSecond) / song.ticksPerBar));
     const part = firstBars(song, Math.min(Math.min(bars, mostBars) * song.ticksPerBar, song.timeline.length));
     this.setTake({ stage: 'recording', song: part.view });
     const folder = await mkdtemp(path.join(tmpdir(), 'mcp-sequencer-'));
     try {
-      const recorded = await this.record(part, part.timeline.length / ticksPerSecond, folder, signal);
+      const { timeline, solos } = addSolos(part.timeline, muted, ticksPerSecond);
+      const recorded = await this.record({ ...part, timeline }, timeline.length / ticksPerSecond, folder, signal);
       const playing = { timeline: part.timeline, view: part.view, ...this.player.getFeel() };
       this.setTake({ stage: 'analysing', song: part.view });
       const bytes = await readFile(path.join(folder, 'audio'));
@@ -109,7 +150,19 @@ export class Listener {
       const { bars: heardBars, notes, from, until } = lineUp(playing, this.getPoints(), recorded.startedAt, recorded.frames / rate);
       if (until - from < 1) throw new Error('The recording missed the music. Try again');
       const heard = samples.slice(Math.round(from * rate) * channels, Math.round(until * rate) * channels);
-      return await analyzeInWorker({ samples: heard, channels, rate, bars: heardBars, notes });
+      const parts: PartSound[] = solos.flatMap(({ instrument, start }) => {
+        const point = this.getPoints().find((p) => p.running && p.song === part.view && p.tick !== null && p.tick >= start);
+        if (!point) return [];
+        const second = (point.at - recorded.startedAt) / 1000;
+        const cut = (a: number, b: number) => samples.slice(Math.max(0, Math.round(a * rate)) * channels, Math.round(b * rate) * channels);
+        return [{
+          instrument,
+          channel: this.player.getChannel(instrument),
+          before: cut(second - SOLO_BEFORE_SECONDS, second),
+          during: cut(second, second + SOLO_SECONDS)
+        }];
+      });
+      return await analyzeInWorker({ samples: heard, channels, rate, bars: heardBars, notes, parts });
     } finally {
       this.setTake(null);
       await rm(folder, { recursive: true, force: true });

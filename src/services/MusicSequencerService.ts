@@ -38,6 +38,25 @@ export class MusicSequencerService {
     return loop;
   }
 
+  getLoop(loopId: string): Loop {
+    const loop = this.loops.get(loopId);
+    if (!loop) throw new Error(`Loop with ID ${loopId} does not exist`);
+    return loop;
+  }
+
+  deleteLoop(loopId: string): { loopId: string; status: 'deleted' } {
+    this.getLoop(loopId);
+    const users = [
+      ...[...this.scenes.values()].filter((s) => s.loopIds.includes(loopId)).map((s) => `scene "${s.name}" (${s.sceneId})`),
+      ...[...this.arrangements.values()]
+        .filter((a) => a.steps.some((step) => step.targetType === 'loop' && step.targetId === loopId))
+        .map((a) => `arrangement "${a.name}" (${a.arrangementId})`)
+    ];
+    if (users.length) throw new Error(`Loop with ID ${loopId} is still used by ${users.join(' and ')}. Remove it from there first`);
+    this.loops.delete(loopId);
+    return { loopId, status: 'deleted' };
+  }
+
   // Scene Operations
   createScene(params: CreateSceneParams): Scene {
     // Validate all loop IDs exist

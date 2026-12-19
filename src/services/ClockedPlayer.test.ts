@@ -238,3 +238,18 @@ test('rejects arrangements that cannot be played', () => {
     assert.throws(() => buildTimeline(service.getFullState(), 'arrangement', arrangementId), /repetitions/);
   }
 });
+
+test('keeps channels steady, and gives a freed one to the next new instrument', () => {
+  const player = new ClockedPlayer(() => {}, () => 120);
+  for (const name of ['piano', 'synth bass', 'drums', 'Piano ']) player.reserveChannel(name);
+  assert.deepEqual([player.getChannel('PIANO'), player.getChannel('drums'), player.getChannel('pad')], [1, 3, null]);
+  player.releaseChannel('synth bass');
+  assert.deepEqual(player.getInstruments(), ['piano', '', 'drums']);
+  const restored = new ClockedPlayer(() => {}, () => 120);
+  restored.restore(player.getInstruments(), []);
+  assert.equal(restored.getChannel('drums'), 3);
+  restored.reserveChannel('pad');
+  assert.deepEqual(restored.getInstruments(), ['piano', 'pad', 'drums']);
+  for (let i = 0; i < 13; i++) restored.reserveChannel(`part ${i}`);
+  assert.throws(() => restored.reserveChannel('one more'), /Reuse one of these names/);
+});

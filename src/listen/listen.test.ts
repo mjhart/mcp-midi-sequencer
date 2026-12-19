@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { analyze } from './analyze.js';
 import { fft, loudness, spectra } from './dsp.js';
-import { PositionPoint, Playing, firstBars, lineUp } from './listen.js';
+import { PositionPoint, Playing, addSolos, firstBars, lineUp } from './listen.js';
 import { buildSongView } from '../services/songView.js';
 import { buildTimeline } from '../services/timeline.js';
 import { MusicSequencerService } from '../services/MusicSequencerService.js';
@@ -118,4 +118,30 @@ test('hears the notes that were sent, and how late they arrive', () => {
   // Short notes blur into neighbouring pitches, so this never reaches 100%.
   assert.ok(Number(/(\d+)% of pitch energy/.exec(line(text, 'A bar 1'))![1]) > 75, line(text, 'A bar 1'));
   assert.equal(png.subarray(1, 4).toString(), 'PNG');
+});
+
+test('plays each unmuted instrument alone after the music', () => {
+  const service = new MusicSequencerService();
+  const note = (pitch: number, startTime: number, duration: number) => ({ pitch, velocity: 100, startTime, duration });
+  const loop = (instrument: string, notes: ReturnType<typeof note>[]) => service.createLoop({ instrument, length: 384, notes }).loopId;
+  const loopIds = [loop('Piano', [note(60, 0, 384)]), loop('bass', [note(36, 100, 48), note(38, 336, 48)]), loop('pad', [note(48, 0, 384)])];
+  const { sceneId } = service.createScene({ name: 'A', loopIds });
+  const main = buildTimeline(service.getFullState(), 'scene', sceneId);
+  const { timeline, solos } = addSolos(main, ['pad'], 192); // 120 bpm
+  assert.deepEqual(solos, [{ instrument: 'piano', start: 648 }, { instrument: 'bass', start: 1032 }]);
+  assert.equal(timeline.length, 1416);
+  assert.deepEqual(timeline.notes.slice(main.notes.length).map((n) => [n.pitch, n.start, n.end]), [[60, 648, 888], [36, 1036, 1084]]);
+  assert.equal(main.notes.length, 4);
+});
+
+test('says which instruments were silent on their own', () => {
+  const parts = [
+    { instrument: 'piano', channel: 1, before: stereo(new Float32Array(RATE / 4)), during: stereo(sine(440, 2, 0.1)) },
+    { instrument: 'bass', channel: 2, before: stereo(sine(440, 0.25, 0.01)), during: stereo(sine(440, 2, 0.01)) },
+    { instrument: 'pad', channel: 3, before: stereo(new Float32Array(RATE / 4)), during: stereo(new Float32Array(2 * RATE)) }
+  ];
+  const { text } = analyze({ samples: stereo(sine(440, 1, 0.1)), channels: 2, rate: RATE, bars: [], notes: [], parts });
+  assert.equal(line(text, 'piano'), 'piano (MIDI channel 1): -23.0');
+  assert.match(line(text, 'bass'), /not heard above/);
+  assert.match(line(text, 'pad'), /SILENT/);
 });

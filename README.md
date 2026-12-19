@@ -28,30 +28,35 @@ The server will listen on port 8081 by default, with the MCP endpoint at `/mcp`.
 
 ## Playing through Ableton Live
 
-On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer". Notes go out through it, and playback follows the MIDI clock and transport that Live sends back.
+On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer". Notes go out through it, along with MIDI clock, so Live can follow the sequencer's tempo and its starts and stops.
 
 1. Start the server.
-2. In Live, open Settings > Link, Tempo & MIDI. Under MIDI Ports, turn on **Track** for the "MCP Sequencer" input and **Sync** for the "MCP Sequencer" output. Leave Sync off for the input. In the output port's options, use the **Song** MIDI Clock Type so playback follows jumps in the arrangement.
-3. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, listed in the `play` result.
-4. Call `play`, then press play in Live.
+2. In Live, open Settings > Link, Tempo & MIDI. Under MIDI Ports, turn on **Track** and **Sync** for the "MCP Sequencer" input.
+3. Turn off **Link** if it is on, then turn on **EXT** at the left of Live's control bar. Live's own play button and tempo do nothing while EXT is on.
+4. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, listed in the `play` result.
+5. Call `play`, or press Play on the web page.
 
-Live's tempo is used, not `set_tempo`. Bar lines for a mid-song launch come from `set_time_signature`. C4 is MIDI note 60, which Live shows as C3.
+Step 3 is only needed if Live has clips, a metronome or synced effects that should keep time with the sequencer. Notes play either way. C4 is MIDI note 60, which Live shows as C3.
 
 ## Jamming along
 
-Open http://localhost:8081 while the server runs. The page follows Live and shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. Pick what plays from the menu, and turn off any part you want to play yourself.
+Open http://localhost:8081 while the server runs. Play, stop and set the tempo there, or press the space bar to play and stop. The page shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. Pick what plays from the menu, and turn off any part you want to play yourself.
 
 Chords and the key come from the `chords` and `key` saved with each scene.
 
 ## Letting Claude listen
 
-The `listen` tool records Ableton's output for a few bars and describes it: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
+The `listen` tool plays part of the song once, records Ableton's output while it does, then stops the sequencer. It describes what it heard: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
 
 ```bash
 npm run build:native
 ```
 
-The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton, and deletes the recording once it has been analysed. Nothing needs changing in Ableton.
+The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton, and deletes the recording once it has been analysed. The web page shows a red banner while it is recording.
+
+## Saved songs
+
+Everything you make is saved to `data/song.json` after each change and loaded again when the server starts, including the MIDI channels, muted parts and what was ready to play. Set `SONG_FILE` to use another file.
 
 ## MCP Operations
 
@@ -111,21 +116,22 @@ The server implements the following MCP operations:
   - Parameters:
     - `numerator`: positive number
     - `denominator`: positive number
-- `set_tempo`: Set the global tempo in BPM
+- `set_tempo`: Set the tempo in BPM, which Ableton can follow
   - Parameters:
-    - `bpm`: positive number
+    - `bpm`: number from 20 to 400
 
 ### Playback
-- `play`: Play a loop, scene or arrangement in time with the MIDI clock. It starts at the next bar, or when the transport starts
+- `play`: Play a loop, scene or arrangement. It starts at once, or at the next bar if something is already playing
   - Parameters:
     - `targetType`: 'loop' | 'scene' | 'arrangement'
     - `targetId`: string
     - `loop`: boolean (optional; on by default for loops and scenes)
-- `stop`: Stop playback and release all notes
+- `stop`: Stop playback. What was playing stays ready to play again from the top
 
 ### Listening
-- `listen`: Record what Ableton is playing and report how it sounds
+- `listen`: Play something once, record Ableton while it plays, and report how it sounds
   - Parameters:
+    - `targetType`, `targetId`: what to play (optional; what is ready to play by default)
     - `bars`: number from 1 to 16 (optional; 8 by default)
 
 ### State Management
@@ -137,7 +143,7 @@ The server implements the following MCP operations:
     - `swing`: swing settings
     - `timeSignature`: time signature settings
     - `tempo`: tempo settings
-    - `playback`: playback status, MIDI channels, and the clock being received
+    - `playback`: playback status, tempo, position and MIDI channels
 
 ## Example MCP Request
 

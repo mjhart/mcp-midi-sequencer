@@ -1,17 +1,13 @@
 import { TICKS_PER_BEAT, TargetType, Timeline, applySwing, removeSwing } from './timeline.js';
+import { CLOCKS_PER_BEAT } from './Clock.js';
 import { SongView } from './songView.js';
 
-// MIDI clock runs at 24 pulses per quarter note; the sequencer uses 96 ticks.
-const CLOCKS_PER_BEAT = 24;
 const TICKS_PER_CLOCK = TICKS_PER_BEAT / CLOCKS_PER_BEAT;
-const CLOCK_TIMEOUT_MS = 1000;
 const TICKS_PER_UPDATE = TICKS_PER_BEAT / 4;
 
 const CLOCK = 0xf8;
 const START = 0xfa;
-const CONTINUE = 0xfb;
 const STOP = 0xfc;
-const SONG_POSITION = 0xf2;
 const NOTE_ON = 0x90;
 const NOTE_OFF = 0x80;
 
@@ -25,19 +21,20 @@ export interface PlayRequest {
 }
 
 export interface PlaybackStatus {
-  status: 'stopped' | 'waiting_for_clock' | 'waiting_for_transport' | 'waiting_for_next_bar' | 'playing' | 'finished';
+  status: 'stopped' | 'ready' | 'waiting_for_next_bar' | 'playing';
   targetType?: TargetType;
   targetId?: string;
   loop?: boolean;
   channels: { instrument: string; channel: number; muted: boolean }[];
-  clock: { receiving: boolean; transportRunning: boolean; bpm: number | null; positionInBeats: number };
+  bpm: number;
+  positionInBeats: number;
 }
 
 /** What the jam-along page needs to follow along. */
 export interface JamPosition {
   status: PlaybackStatus['status'];
   running: boolean;
-  bpm: number | null;
+  bpm: number;
   tick: number | null; // position in the current song, or null before it starts
 }
 
@@ -53,14 +50,12 @@ interface ActiveNote {
 }
 
 /**
- * Plays a timeline in step with incoming MIDI clock. The clock source owns the
- * transport: notes only sound while it is running, at its tempo and position.
+ * Plays a timeline, and leads other apps: it sends MIDI clock all the time, so
+ * they know the tempo, and start and stop messages around the music.
  */
 export class ClockedPlayer {
   private running = false;
   private position = 0; // song position of the next clock, in ticks
-  private clockTimes: number[] = [];
-  private lastMessageTime = -Infinity;
   private current: Playing | null = null;
   private next: Playing | null = null;
   private active: ActiveNote[] = [];
@@ -73,12 +68,12 @@ export class ClockedPlayer {
 
   constructor(
     private readonly send: (message: number[]) => void,
-    private readonly swingAmount: () => number = () => 0,
-    private readonly now: () => number = () => performance.now()
+    private readonly bpm: () => number,
+    private readonly swingAmount: () => number = () => 0
   ) {}
 
-  /** Plays from the next bar if the transport is running, otherwise when it starts. */
-  play(request: PlayRequest): PlaybackStatus {
+  /** Takes over at the next bar if something is playing. Otherwise gets ready, for start() to play. */
+  cue(request: PlayRequest): PlaybackStatus {
     this.assignChannels(request.timeline);
     if (this.running) {
       const bar = request.ticksPerBar;
@@ -88,7 +83,7 @@ export class ClockedPlayer {
     } else {
       this.current = { ...request, anchor: 0, cursor: 0 };
       this.next = null;
-      this.seek(this.position);
+      this.rewind();
     }
     this.onUpdate('song');
     return this.getStatus();
@@ -111,79 +106,71 @@ export class ClockedPlayer {
     return { current: this.current?.view ?? null, next: this.next?.view ?? null };
   }
 
-  /** What is sounding: the notes, their song, and which instruments are muted. */
-  getCurrent(): { timeline: Timeline; view: SongView; muted: string[]; swing: number } | null {
-    if (!this.current?.view) return null;
-    return { timeline: this.current.timeline, view: this.current.view, muted: [...this.muted], swing: this.swingAmount() };
+  /** How the written notes are altered as they are sent. */
+  getFeel(): { muted: string[]; swing: number } {
+    return { muted: [...this.muted], swing: this.swingAmount() };
+  }
+
+  /** The instruments in channel order, so Ableton's tracks still match after a restart. */
+  getInstruments(): string[] {
+    return [...this.channels.keys()];
+  }
+
+  restore(instruments: string[], muted: string[]): void {
+    for (const name of instruments.slice(0, 16)) this.channels.set(instrumentKey(name), this.channels.size);
+    for (const name of muted) this.muted.add(instrumentKey(name));
   }
 
   getJamPosition(): JamPosition {
-    const { status, clock } = this.getStatus();
+    const { status, bpm } = this.getStatus();
     let tick: number | null = null;
     if (this.current && this.position >= this.current.anchor) {
       const { length } = this.current.timeline;
       const played = this.position - this.current.anchor;
       tick = this.current.loop ? played % length : Math.min(played, length);
     }
-    return { status, running: this.running, bpm: clock.bpm, tick };
+    return { status, running: this.running, bpm, tick };
   }
 
-  /** Stops playback. The clock source's own transport is not affected. */
+  /** Plays what is ready from the top. The next clock is its first beat. */
+  start(): PlaybackStatus {
+    if (this.current && !this.running) {
+      this.rewind();
+      this.running = true;
+      this.send([START]);
+      this.onUpdate('song');
+    }
+    return this.getStatus();
+  }
+
+  /** Stops, leaving the song ready to play again from the top. */
   stop(): PlaybackStatus {
-    this.current = null;
-    this.next = null;
-    this.releaseNotes();
+    const wasRunning = this.running;
+    this.running = false;
+    this.rewind();
+    if (wasRunning) this.send([STOP]);
     this.onUpdate('song');
     return this.getStatus();
   }
 
-  /** Handles a message from the clock source. */
-  receive(message: number[]): void {
-    this.lastMessageTime = this.now();
-    switch (message[0]) {
-      case CLOCK:
-        this.onClock();
-        break;
-      case START:
-        this.running = true;
-        this.seek(0);
-        break;
-      case CONTINUE:
-        this.running = true;
-        this.seek(this.position);
-        break;
-      case STOP:
-        this.running = false;
-        this.releaseNotes();
-        this.onUpdate('position');
-        break;
-      case SONG_POSITION:
-        // Counted in sixteenth notes, as two 7-bit values.
-        this.seek(((message[2] << 7) | message[1]) * (TICKS_PER_BEAT / 4));
-        break;
-    }
+  /** What would play next, to put back later. */
+  getReady(): PlayRequest | null {
+    return this.next ?? this.current;
   }
 
-  /** Silences notes if the clock disappears without a stop message. */
-  checkClock(): void {
-    // Any message counts: a start arrives just before the first clock that follows it.
-    if (this.running && this.now() - this.lastMessageTime >= CLOCK_TIMEOUT_MS) {
-      this.running = false;
-      this.releaseNotes();
-      this.onUpdate('position');
-    }
+  /** Stops and forgets the song. */
+  clear(): void {
+    this.current = null;
+    this.next = null;
+    this.stop();
   }
 
   getStatus(): PlaybackStatus {
     const target = this.next ?? this.current;
-    const receiving = this.isReceivingClock();
-    const interval = this.clockInterval();
     let status: PlaybackStatus['status'];
     if (!target) status = 'stopped';
-    else if (!receiving) status = 'waiting_for_clock';
-    else if (!this.running) status = 'waiting_for_transport';
+    else if (!this.running) status = 'ready';
     else if (this.next) status = 'waiting_for_next_bar';
-    else if (!target.loop && target.cursor >= target.timeline.length) status = 'finished';
     else status = 'playing';
     return {
       status,
@@ -193,21 +180,14 @@ export class ClockedPlayer {
         channel: channel + 1,
         muted: this.muted.has(instrument)
       })),
-      clock: {
-        receiving,
-        transportRunning: this.running,
-        bpm: receiving && interval ? Math.round((60_000 / (interval * CLOCKS_PER_BEAT)) * 10) / 10 : null,
-        positionInBeats: this.position / TICKS_PER_BEAT
-      }
+      bpm: this.bpm(),
+      positionInBeats: this.position / TICKS_PER_BEAT
     };
   }
 
-  private onClock(): void {
-    const time = this.now();
-    const last = this.clockTimes.at(-1);
-    if (last !== undefined && time - last > CLOCK_TIMEOUT_MS) this.clockTimes = [];
-    this.clockTimes.push(time);
-    if (this.clockTimes.length > CLOCKS_PER_BEAT + 1) this.clockTimes.shift();
+  /** Moves on by one MIDI clock. Called steadily, whether or not anything is playing. */
+  tick(): void {
+    this.send([CLOCK]);
     if (!this.running) return;
 
     this.flushPending();
@@ -219,6 +199,10 @@ export class ClockedPlayer {
     }
     const from = this.position;
     if (from % TICKS_PER_UPDATE === 0) this.onUpdate('position');
+    if (this.current && !this.current.loop && !this.next && from - this.current.anchor >= this.current.timeline.length) {
+      this.stop(); // played to the end
+      return;
+    }
     this.position += TICKS_PER_CLOCK;
     if (this.current && from >= this.current.anchor) this.playWindow(this.current, from - this.current.anchor);
   }
@@ -256,7 +240,7 @@ export class ClockedPlayer {
     const isOn = (message: number[]) => ((message[0] & 0xf0) === NOTE_ON ? 1 : 0);
     events.sort((a, b) => a.at - b.at || isOn(a.message) - isOn(b.message));
 
-    const msPerTick = (this.clockInterval() ?? 0) / TICKS_PER_CLOCK;
+    const msPerTick = 60_000 / (this.bpm() * TICKS_PER_BEAT);
     for (const { at, message } of events) {
       const delay = (applySwing(at, swing) - from) * msPerTick;
       if (delay < 1 && this.pending.length === 0) this.send(message);
@@ -286,19 +270,15 @@ export class ClockedPlayer {
     }
   }
 
-  private seek(position: number): void {
+  private rewind(): void {
     this.releaseNotes();
-    this.position = position;
-    if (this.next) {
-      this.current = this.next;
-      this.next = null;
-    }
+    this.position = 0;
+    this.current = this.next ?? this.current;
+    this.next = null;
     if (this.current) {
-      // Moving back before the launch point plays the target from the top of the song.
-      if (position < this.current.anchor) this.current.anchor = 0;
-      this.current.cursor = removeSwing(position - this.current.anchor, this.swingAmount());
+      this.current.anchor = 0;
+      this.current.cursor = 0;
     }
-    this.onUpdate('song');
   }
 
   /** Ends every note, or only those on one channel. */
@@ -324,17 +304,6 @@ export class ClockedPlayer {
       throw new Error('MIDI has 16 channels, so at most 16 different instruments can be played');
     }
     for (const instrument of added) this.channels.set(instrument, this.channels.size);
-  }
-
-  private isReceivingClock(): boolean {
-    const last = this.clockTimes.at(-1);
-    return last !== undefined && this.now() - last < CLOCK_TIMEOUT_MS;
-  }
-
-  /** Average milliseconds between clocks over the last beat. */
-  private clockInterval(): number | null {
-    const times = this.clockTimes;
-    return times.length < 2 ? null : (times[times.length - 1] - times[0]) / (times.length - 1);
   }
 }
 

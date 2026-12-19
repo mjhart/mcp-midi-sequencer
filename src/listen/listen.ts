@@ -5,13 +5,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { setTimeout as pause } from 'node:timers/promises';
+import { ClockedPlayer, PlayRequest } from '../services/ClockedPlayer.js';
 import { SongView } from '../services/songView.js';
-import { Timeline, applySwing } from '../services/timeline.js';
+import { TICKS_PER_BEAT, Timeline, applySwing } from '../services/timeline.js';
 import type { Analysis, HeardBar, Recording, SentNote } from './analyze.js';
 
 const APP = fileURLToPath(new URL('../../native/build/MCP Sequencer capture.app', import.meta.url));
 const ABLETON = 'com.ableton.live';
 const MAX_SECONDS = 45; // MCP clients commonly give up on a tool after a minute
+const LEAD_SECONDS = 2; // for the capture app to open before the music starts
+const TAIL_SECONDS = 1; // for the last notes to ring out
+const CANCELLED = 'Listening was cancelled';
 const DRUMS = /drum|perc|kit|kick|snare|hat|clap|cymbal/i;
 
 /** Where the song was at a moment in time, as reported by the player. */
@@ -29,35 +34,125 @@ export interface Playing {
   swing: number;
 }
 
-let busy = false;
-
-/** Records Ableton for a while and describes what it sounds like. */
-export async function listen(seconds: number, getPlaying: () => Playing | null, getPoints: () => PositionPoint[]): Promise<Analysis> {
-  if (process.platform !== 'darwin') throw new Error('Listening only works on macOS');
-  if (!existsSync(APP)) throw new Error('The capture app is not built yet. Run "npm run build:native" in the project folder');
-  if (busy) throw new Error('Already listening. Wait for that to finish');
-  busy = true;
-  const folder = await mkdtemp(path.join(tmpdir(), 'mcp-sequencer-'));
-  try {
-    const playing = getPlaying();
-    const recorded = await capture(Math.min(seconds, MAX_SECONDS), folder);
-    const bytes = await readFile(path.join(folder, 'audio'));
-    const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-    const { bars, notes, until } = lineUp(playing, getPoints(), recorded.startedAt, recorded.frames / recorded.sampleRate);
-    const heard = samples.slice(0, Math.round(until * recorded.sampleRate) * recorded.channels);
-    return await analyzeInWorker({ samples: heard, channels: recorded.channels, rate: recorded.sampleRate, bars, notes });
-  } finally {
-    busy = false;
-    await rm(folder, { recursive: true, force: true });
-  }
+/** What the web page shows while Claude is listening. */
+export interface Take {
+  stage: 'recording' | 'analysing';
+  song: SongView;
 }
 
-async function capture(seconds: number, folder: string) {
+/** The first part of a song, played once. */
+export function firstBars<T extends { timeline: Timeline; view: SongView }>(song: T, length: number): T & { loop: boolean } {
+  const { timeline, view } = song;
+  return {
+    ...song,
+    loop: false,
+    timeline: {
+      length,
+      notes: timeline.notes.filter((n) => n.start < length).map((n) => ({ ...n, end: Math.min(n.end, length) }))
+    },
+    view: {
+      ...view,
+      loop: false,
+      length,
+      sections: view.sections.filter((s) => s.start < length).map((s) => ({
+        ...s,
+        length: Math.min(s.length, length - s.start),
+        chords: s.chords.filter((c) => c.start < length)
+      }))
+    }
+  };
+}
+
+/** Plays part of a song once, records Ableton while it does, and describes what it sounds like. */
+export class Listener {
+  private take: Take | null = null;
+  private controller: AbortController | null = null;
+
+  constructor(
+    private readonly player: ClockedPlayer,
+    private readonly getPoints: () => PositionPoint[],
+    private readonly onChange: () => void
+  ) {}
+
+  getTake(): Take | null {
+    return this.take;
+  }
+
+  /** True while the player is needed for a recording. */
+  isPlaying(): boolean {
+    return this.take?.stage === 'recording';
+  }
+
+  cancel(): void {
+    this.controller?.abort();
+  }
+
+  async listen(song: PlayRequest & { view: SongView }, bars: number, clientGone: AbortSignal): Promise<Analysis> {
+    if (process.platform !== 'darwin') throw new Error('Listening only works on macOS');
+    if (!existsSync(APP)) throw new Error('The capture app is not built yet. Run "npm run build:native" in the project folder');
+    if (this.take) throw new Error('Already listening. Wait for that to finish');
+    this.controller = new AbortController();
+    const signal = AbortSignal.any([this.controller.signal, clientGone]);
+    const { bpm } = this.player.getStatus();
+    const ticksPerSecond = (bpm * TICKS_PER_BEAT) / 60;
+    const mostBars = Math.max(1, Math.floor((MAX_SECONDS * ticksPerSecond) / song.ticksPerBar));
+    const part = firstBars(song, Math.min(Math.min(bars, mostBars) * song.ticksPerBar, song.timeline.length));
+    this.setTake({ stage: 'recording', song: part.view });
+    const folder = await mkdtemp(path.join(tmpdir(), 'mcp-sequencer-'));
+    try {
+      const recorded = await this.record(part, part.timeline.length / ticksPerSecond, folder, signal);
+      const playing = { timeline: part.timeline, view: part.view, ...this.player.getFeel() };
+      this.setTake({ stage: 'analysing', song: part.view });
+      const bytes = await readFile(path.join(folder, 'audio'));
+      const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      const { sampleRate: rate, channels } = recorded;
+      const { bars: heardBars, notes, from, until } = lineUp(playing, this.getPoints(), recorded.startedAt, recorded.frames / rate);
+      if (until - from < 1) throw new Error('The recording missed the music. Try again');
+      const heard = samples.slice(Math.round(from * rate) * channels, Math.round(until * rate) * channels);
+      return await analyzeInWorker({ samples: heard, channels, rate, bars: heardBars, notes });
+    } finally {
+      this.setTake(null);
+      await rm(folder, { recursive: true, force: true });
+    }
+  }
+
+  private async record(part: PlayRequest & { view: SongView }, seconds: number, folder: string, signal: AbortSignal) {
+    const ready = this.player.getReady();
+    this.player.clear(); // nothing but the part being recorded should sound
+    try {
+      const recording = capture(LEAD_SECONDS + seconds + TAIL_SECONDS, folder, signal);
+      // If the recording can't start, don't play.
+      await Promise.race([pause(LEAD_SECONDS * 1000), recording]);
+      this.player.cue(part);
+      this.player.start(); // it stops itself at the end
+      return await recording;
+    } finally {
+      this.player.clear();
+      if (ready) this.player.cue(ready);
+    }
+  }
+
+  private setTake(take: Take | null): void {
+    this.take = take;
+    this.onChange();
+  }
+}
+async function capture(seconds: number, folder: string, signal: AbortSignal) {
   const [out, log, errors] = ['audio', 'log', 'errors'].map((name) => path.join(folder, name));
   // Opened as an app, rather than run directly, so macOS gives it its own audio permission.
   const args = ['-W', '-n', '-g', '--stdout', log, '--stderr', errors, APP, '--args', '--bundle', ABLETON, '--seconds', String(seconds), '--out', out];
   await new Promise<void>((resolve, reject) => {
-    execFile('/usr/bin/open', args, { timeout: Math.ceil((seconds + 20) * 1000) }, (error) => (error ? reject(new Error('Could not run the capture app')) : resolve()));
+    // Ending "open" would leave the app recording, so cancelling ends both. The folder's name is unique to this recording.
+    const cancel = () => {
+      execFile('/usr/bin/pkill', ['-f', folder]);
+      reject(new Error(CANCELLED));
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    execFile('/usr/bin/open', args, { timeout: Math.ceil((seconds + 20) * 1000) }, (error) => {
+      signal.removeEventListener('abort', cancel);
+      if (error) reject(new Error('Could not run the capture app'));
+      else resolve();
+    });
   });
   const read = (file: string) => readFile(file, 'utf8').catch(() => '');
   const result = (await read(log)).trim();
@@ -69,21 +164,33 @@ async function capture(seconds: number, folder: string) {
 }
 
 /**
- * Works out which bars and notes fell in the recording, and when the song stopped if that was before the end.
- * There are no bars or notes if the song wasn't playing at the start, or jumped about.
+ * Finds the song in the recording, as seconds "from" and "until", and the bars and notes within it, timed from its start.
+ * "until" is 0 if it never played. There are no bars or notes if the song jumped about.
  */
 export function lineUp(
-  playing: Playing | null, points: PositionPoint[], startedAt: number, recordedSeconds: number
-): { bars: HeardBar[]; notes: SentNote[]; until: number } {
-  const none = { bars: [], notes: [], until: recordedSeconds };
-  if (!playing) return none;
+  playing: Playing, points: PositionPoint[], startedAt: number, recordedSeconds: number
+): { bars: HeardBar[]; notes: SentNote[]; from: number; until: number } {
   const { timeline, view, muted, swing } = playing;
   let during = points.filter((p) => p.at >= startedAt - 1000 && p.at <= startedAt + recordedSeconds * 1000 + 1000);
-  const same = (p: PositionPoint) => p.running && p.tick !== null && p.song?.targetId === view.targetId;
+  // The very same view, as the song may also have been playing just before it was started for this recording.
+  const same = (p: PositionPoint) => p.running && p.tick !== null && p.song === view;
+  const begin = during.findIndex(same);
+  if (begin < 0) return { bars: [], notes: [], from: 0, until: 0 };
+  during = during.slice(begin);
+  const from = Math.max(0, (during[0].at - startedAt) / 1000);
+  let until = recordedSeconds;
   const end = during.findIndex((p) => !same(p));
-  const seconds = end < 0 ? recordedSeconds : Math.min(recordedSeconds, (during[end].at - startedAt) / 1000);
-  if (end >= 0) during = during.slice(0, end);
+  if (end >= 0) {
+    until = Math.min(until, (during[end].at - startedAt) / 1000);
+    during = during.slice(0, end);
+  }
+  // If it played to the end, keep a moment for the last notes to ring out.
+  const finished = view.loop ? undefined : during.find((p) => p.tick! >= view.length);
+  if (finished) until = Math.min(recordedSeconds, (finished.at - startedAt) / 1000 + TAIL_SECONDS);
+  const none = { bars: [], notes: [], from, until };
+  const seconds = until - from;
   if (during.length < 4 || seconds < 1) return none;
+  const origin = startedAt + from * 1000;
 
   // Unroll the loop, so ticks only ever go up.
   let laps = 0;
@@ -98,7 +205,7 @@ export function lineUp(
     }
     if (last && unrolled - last.tick > 96) return none; // jumped ahead
     if (last && unrolled === last.tick) continue;
-    track.push({ time: (at - startedAt) / 1000, tick: unrolled });
+    track.push({ time: (at - origin) / 1000, tick: unrolled });
   }
   if (track.length < 4) return none;
 
@@ -113,17 +220,17 @@ export function lineUp(
   const bars: HeardBar[] = [];
   const notes: SentNote[] = [];
   const firstLap = Math.floor(track[0].tick / view.length);
-  const lastLap = Math.floor(track[track.length - 1].tick / view.length);
+  const lastLap = view.loop ? Math.floor(track[track.length - 1].tick / view.length) : 0;
   for (let lap = firstLap; lap <= lastLap; lap++) {
     const offset = lap * view.length;
     for (const section of view.sections) {
       for (let b = 0; b * view.ticksPerBar < section.length; b++) {
-        const from = section.start + b * view.ticksPerBar;
-        const start = timeOf(offset + from);
-        const end = timeOf(offset + Math.min(from + view.ticksPerBar, section.start + section.length));
+        const first = section.start + b * view.ticksPerBar;
+        const start = timeOf(offset + first);
+        const end = timeOf(offset + Math.min(first + view.ticksPerBar, section.start + section.length));
         // Skip slivers of bars at either end.
         if (end > seconds + 0.1 || start < -0.1) continue;
-        const chords = section.chords.filter((c) => c.start >= from && c.start < from + view.ticksPerBar).map((c) => c.symbol);
+        const chords = section.chords.filter((c) => c.start >= first && c.start < first + view.ticksPerBar).map((c) => c.symbol);
         bars.push({ label: `${section.name} bar ${b + 1}${chords.length ? ` (${chords.join(', ')})` : ''}`, start, end });
       }
     }
@@ -134,7 +241,7 @@ export function lineUp(
       if (end > 0 && time < seconds) notes.push({ time, end, pitch: note.pitch, drum: DRUMS.test(note.instrument) });
     }
   }
-  return { bars, notes, until: seconds };
+  return { bars, notes, from, until };
 }
 
 function analyzeInWorker(recording: Recording): Promise<Analysis> {

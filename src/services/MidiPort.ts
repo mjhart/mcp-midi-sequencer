@@ -1,19 +1,12 @@
-import { Input, Output } from '@julusian/midi';
+import { Output } from '@julusian/midi';
 
-/** A virtual MIDI device that other apps, such as Ableton Live, can send to and receive from. */
+/** A virtual MIDI device that other apps, such as Ableton Live, can receive from. */
 export class MidiPort {
-  private input: Input | null = null;
   private output: Output | null = null;
 
-  open(name: string, onMessage: (message: number[]) => void): void {
-    const input = new Input();
+  open(name: string): void {
     const output = new Output();
-    input.on('message', (_deltaTime, message) => onMessage([...message]));
-    // Timing messages are ignored unless asked for. Skip sysex and active sensing.
-    input.ignoreTypes(true, false, true);
-    input.openVirtualPort(name);
     output.openVirtualPort(name);
-    this.input = input;
     this.output = output;
   }
 
@@ -26,9 +19,7 @@ export class MidiPort {
   }
 
   close(): void {
-    this.input?.closePort();
     this.output?.closePort();
-    this.input = null;
     this.output = null;
   }
 }

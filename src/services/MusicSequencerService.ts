@@ -192,6 +192,16 @@ export class MusicSequencerService {
     return this.tempo;
   }
 
+  /** Replaces everything with a saved song. */
+  restore(state: FullState): void {
+    this.loops = new Map(state.loops.map((l) => [l.loopId, l]));
+    this.scenes = new Map(state.scenes.map((s) => [s.sceneId, s]));
+    this.arrangements = new Map(state.arrangements.map((a) => [a.arrangementId, a]));
+    this.swing = state.swing;
+    this.timeSignature = state.timeSignature;
+    this.tempo = state.tempo;
+  }
+
   // State Retrieval
   getFullState(): FullState {
     return {

@@ -16,10 +16,12 @@
             <span class="visually-hidden">Song or section to play</span>
             <select id="picker"></select>
         </label>
-        <button id="stop" type="button">Stop</button>
+        <button id="play" type="button">Play</button>
         <p id="message" role="status"></p>
-        <p id="tempo"></p>
+        <label class="tempo"><input id="tempo" type="number" min="20" max="400" step="1" inputmode="numeric"> bpm</label>
     </header>
+
+    <p id="take" role="status" hidden></p>
 
     <main>
         <p id="where"><strong id="section"></strong> <span id="bar"></span></p>

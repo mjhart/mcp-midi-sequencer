@@ -4,7 +4,7 @@ const TICKS_PER_BEAT = 96; // quarter notes, as the tempo counts them
 const GROUNDS = 5;
 const $ = (id) => document.getElementById(id);
 
-let song = { current: null, next: null, channels: [], position: null };
+let song = { current: null, next: null, channels: [], position: null, take: null };
 let library = [];
 let connected = false;
 let problem = '';
@@ -162,25 +162,38 @@ function drawChart(view, sectionIndex, bar) {
   });
 }
 
+function takeMessage(tick) {
+  const { take } = song;
+  if (!take) return '';
+  const { title, length, ticksPerBar } = take.song;
+  const bars = Math.ceil(length / ticksPerBar);
+  if (take.stage === 'analysing') return `Recorded ${title}. Claude is listening back.`;
+  if (!song.position.running) return `About to record ${title}`;
+  return `Recording ${title}, bar ${Math.min(Math.floor(tick / ticksPerBar) + 1, bars)} of ${bars}`;
+}
+
 function statusMessage() {
   if (!connected) return 'Reconnecting to the sequencer';
   if (problem) return problem;
   if (song.next) return `${song.next.title} starts at the next bar`;
-  if (song.current && !song.position.running) return 'Press play in Ableton to start';
-  if (song.position?.status === 'finished') return 'Finished';
   return '';
 }
 
 function draw() {
   requestAnimationFrame(draw);
-  const view = song.current;
+  // Just before recording, show how the part coming up begins.
+  const view = song.current ?? song.take?.song;
   const running = Boolean(song.position?.running);
+  const recording = Boolean(song.take) && song.take.stage === 'recording';
 
   once('message', statusMessage(), () => { $('message').textContent = statusMessage(); });
-  once('tempo', [bpm, running], () => { $('tempo').textContent = bpm ? `${Math.round(bpm)} bpm` : ''; });
+  once('tempo', [bpm, recording], () => {
+    if (document.activeElement !== $('tempo')) $('tempo').value = bpm ?? '';
+    $('tempo').disabled = recording;
+  });
 
-  const selected = song.next ?? song.current;
-  once('picker', [library, selected?.targetType, selected?.targetId, selected?.title], () => {
+  const selected = song.next ?? song.current ?? (recording ? song.take.song : null);
+  once('picker', [library, recording, running, selected?.targetType, selected?.targetId, selected?.title], () => {
     const options = library.map((item, i) => el('option', { value: i, textContent: item.name || 'Untitled' }));
     const index = library.findIndex((i) => i.targetType === selected?.targetType && i.targetId === selected?.targetId);
     if (index < 0) {
@@ -189,7 +202,9 @@ function draw() {
     }
     $('picker').replaceChildren(...options);
     $('picker').value = index < 0 ? '' : String(index);
-    $('stop').disabled = !selected;
+    $('picker').disabled = recording;
+    $('play').disabled = !selected;
+    $('play').textContent = recording ? 'Cancel recording' : running ? 'Stop' : 'Play';
   });
   once('parts', [view?.instruments, song.channels], () => {
     const parts = song.channels.filter((c) => view?.instruments.includes(c.instrument));
@@ -211,13 +226,19 @@ function draw() {
   drawKeyboard();
 
   const tick = tickNow();
+  once('take', [song.take?.stage ?? null, connected && takeMessage(tick)], () => {
+    $('take').hidden = !song.take || !connected;
+    $('take').dataset.stage = song.take?.stage ?? '';
+    $('take').textContent = takeMessage(tick);
+    document.title = song.take?.stage === 'recording' ? '🔴 Recording' : 'Jam along';
+  });
   const sectionIndex = view ? Math.max(0, view.sections.findLastIndex((s) => s.start <= (tick ?? 0))) : -1;
   const section = view?.sections[sectionIndex];
   $('where').hidden = $('beats').hidden = $('chart').hidden = !section;
   if (!section) {
     once('chord', 'empty', () => {
       $('chord').className = 'message';
-      $('chord').textContent = library.length ? 'Choose a song above, then press play in Ableton.' : 'Ask Claude to write a loop, and it will show up here.';
+      $('chord').textContent = library.length ? 'Choose a song above, then press Play.' : 'Ask Claude to write a loop, and it will show up here.';
     });
     $('coming').hidden = true;
     drawTones(null, null, null);
@@ -280,8 +301,24 @@ async function keepAwake(wanted) {
 
 $('picker').addEventListener('change', (e) => {
   const { targetType, targetId } = library[e.target.value];
-  send('/api/play', { targetType, targetId });
+  send('/api/cue', { targetType, targetId });
 });
-$('stop').addEventListener('click', () => send('/api/stop', {}));
+
+const togglePlay = () => send(song.position?.running || song.take?.stage === 'recording' ? '/api/stop' : '/api/start', {});
+$('play').addEventListener('click', togglePlay);
+document.addEventListener('keydown', (e) => {
+  // Space plays and stops, unless it is already doing something to the focused control.
+  if (e.code !== 'Space' || e.repeat || e.target.closest('button, select, input') || $('play').disabled) return;
+  e.preventDefault();
+  togglePlay();
+});
+
+$('tempo').addEventListener('change', () => {
+  const value = $('tempo').valueAsNumber;
+  if ($('tempo').checkValidity() && value) send('/api/tempo', { bpm: value });
+  else $('tempo').value = bpm;
+});
+$('tempo').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('tempo').addEventListener('blur', () => { delete drawn.tempo; });
 
 draw();

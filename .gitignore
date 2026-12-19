@@ -5,6 +5,9 @@ node_modules/
 dist/
 build/
 
+# Saved songs
+/data/
+
 # TypeScript cache
 *.tsbuildinfo
 

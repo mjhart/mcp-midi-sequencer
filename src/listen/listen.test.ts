@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { analyze } from './analyze.js';
 import { fft, loudness, spectra } from './dsp.js';
-import { PositionPoint, Playing, lineUp } from './listen.js';
+import { PositionPoint, Playing, firstBars, lineUp } from './listen.js';
 import { buildSongView } from '../services/songView.js';
 import { buildTimeline } from '../services/timeline.js';
 import { MusicSequencerService } from '../services/MusicSequencerService.js';
@@ -77,7 +77,23 @@ test('lines the song up with the recording, round the loop', () => {
   const early = stoppedAt(42);
   assert.deepEqual([early.until, early.bars.map((b) => b.label)], [5.25, ['A bar 2', 'A bar 1 (Cm)']]);
   assert.ok(early.notes.every((n) => n.time < 5.25));
-  assert.deepEqual(stoppedAt(0), { bars: [], notes: [], until: 7 });
+  assert.deepEqual(stoppedAt(0), { bars: [], notes: [], from: 0, until: 0 });
+});
+
+test('finds a part played once within a longer recording', () => {
+  const { playing } = makeSong(0);
+  const part = { ...playing, ...firstBars(playing, 384) };
+  assert.deepEqual([part.timeline.notes.length, part.view.sections[0].length, part.view.loop], [4, 384, false]);
+  // Two seconds of nothing, one bar of music, then it stops and goes back to the top.
+  const points: PositionPoint[] = Array.from({ length: 60 }, (_, i) => ({
+    at: 10_000 + i * 125, running: i >= 16 && i <= 32, tick: i < 16 ? null : i <= 32 ? (i - 16) * 24 : 0, song: i < 16 ? null : part.view
+  }));
+  // The same scene was playing normally until just before.
+  points.unshift({ at: 9_500, running: true, tick: 96, song: { ...part.view, loop: true } }, { at: 9_600, running: true, tick: null, song: null });
+  const { from, until, bars, notes } = lineUp(part, points, 10_000, 7);
+  assert.deepEqual([from, until], [2, 5]);
+  assert.deepEqual(bars.map((b) => [b.label, b.start, b.end]), [['A bar 1 (Cm)', 0, 2]]);
+  assert.deepEqual(notes.map((n) => n.time), [0, 0.5, 1, 1.5]);
 });
 
 test('moves the bars by the measured delay', () => {

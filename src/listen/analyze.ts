@@ -64,7 +64,7 @@ export function analyze({ samples, channels: count, rate, bars: sentBars, notes:
   const png = drawSpectrogram(frames, rate / size, hop / rate, bars);
   const lufs = loudness(channels, rate);
   if (lufs === null) {
-    lines.push('It was silent. Check that Ableton is playing and its tracks are not muted. If it was audible, macOS may be blocking "MCP Sequencer capture" under Privacy & Security > Screen & System Audio Recording.');
+    lines.push('It was silent. Check that the tracks in Ableton are not muted. If it was audible, macOS may be blocking "MCP Sequencer capture" under Privacy & Security > Screen & System Audio Recording.');
     return { text: lines.join('\n'), png };
   }
   const rms = toDb(sum / samples.length);

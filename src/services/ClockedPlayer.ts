@@ -1,9 +1,11 @@
 import { TICKS_PER_BEAT, TargetType, Timeline, applySwing, removeSwing } from './timeline.js';
+import { SongView } from './songView.js';
 
 // MIDI clock runs at 24 pulses per quarter note; the sequencer uses 96 ticks.
 const CLOCKS_PER_BEAT = 24;
 const TICKS_PER_CLOCK = TICKS_PER_BEAT / CLOCKS_PER_BEAT;
 const CLOCK_TIMEOUT_MS = 1000;
+const TICKS_PER_UPDATE = TICKS_PER_BEAT / 4;
 
 const CLOCK = 0xf8;
 const START = 0xfa;
@@ -19,6 +21,7 @@ export interface PlayRequest {
   timeline: Timeline;
   loop: boolean;
   ticksPerBar: number;
+  view?: SongView;
 }
 
 export interface PlaybackStatus {
@@ -26,8 +29,16 @@ export interface PlaybackStatus {
   targetType?: TargetType;
   targetId?: string;
   loop?: boolean;
-  channels: { instrument: string; channel: number }[];
+  channels: { instrument: string; channel: number; muted: boolean }[];
   clock: { receiving: boolean; transportRunning: boolean; bpm: number | null; positionInBeats: number };
+}
+
+/** What the jam-along page needs to follow along. */
+export interface JamPosition {
+  status: PlaybackStatus['status'];
+  running: boolean;
+  bpm: number | null;
+  tick: number | null; // position in the current song, or null before it starts
 }
 
 interface Playing extends PlayRequest {
@@ -49,11 +60,16 @@ export class ClockedPlayer {
   private running = false;
   private position = 0; // song position of the next clock, in ticks
   private clockTimes: number[] = [];
+  private lastMessageTime = -Infinity;
   private current: Playing | null = null;
   private next: Playing | null = null;
   private active: ActiveNote[] = [];
   private pending: { timer: NodeJS.Timeout; message: number[] }[] = [];
   private channels = new Map<string, number>();
+  private muted = new Set<string>();
+
+  /** Called with 'song' when what is playing changes, and 'position' as it moves. */
+  onUpdate: (kind: 'song' | 'position') => void = () => {};
 
   constructor(
     private readonly send: (message: number[]) => void,
@@ -74,7 +90,42 @@ export class ClockedPlayer {
       this.next = null;
       this.seek(this.position);
     }
+    this.onUpdate('song');
     return this.getStatus();
+  }
+
+  /** Silences one instrument, so someone can play that part themselves. */
+  setMuted(instrument: string, muted: boolean): void {
+    const key = instrumentKey(instrument);
+    if (muted) {
+      this.muted.add(key);
+      const channel = this.channels.get(key);
+      if (channel !== undefined) this.releaseNotes(channel);
+    } else {
+      this.muted.delete(key);
+    }
+    this.onUpdate('song');
+  }
+
+  getSongs(): { current: SongView | null; next: SongView | null } {
+    return { current: this.current?.view ?? null, next: this.next?.view ?? null };
+  }
+
+  /** What is sounding: the notes, their song, and which instruments are muted. */
+  getCurrent(): { timeline: Timeline; view: SongView; muted: string[]; swing: number } | null {
+    if (!this.current?.view) return null;
+    return { timeline: this.current.timeline, view: this.current.view, muted: [...this.muted], swing: this.swingAmount() };
+  }
+
+  getJamPosition(): JamPosition {
+    const { status, clock } = this.getStatus();
+    let tick: number | null = null;
+    if (this.current && this.position >= this.current.anchor) {
+      const { length } = this.current.timeline;
+      const played = this.position - this.current.anchor;
+      tick = this.current.loop ? played % length : Math.min(played, length);
+    }
+    return { status, running: this.running, bpm: clock.bpm, tick };
   }
 
   /** Stops playback. The clock source's own transport is not affected. */
@@ -82,26 +133,29 @@ export class ClockedPlayer {
     this.current = null;
     this.next = null;
     this.releaseNotes();
+    this.onUpdate('song');
     return this.getStatus();
   }
 
   /** Handles a message from the clock source. */
   receive(message: number[]): void {
+    this.lastMessageTime = this.now();
     switch (message[0]) {
       case CLOCK:
         this.onClock();
         break;
       case START:
-        this.seek(0);
         this.running = true;
+        this.seek(0);
         break;
       case CONTINUE:
-        this.seek(this.position);
         this.running = true;
+        this.seek(this.position);
         break;
       case STOP:
         this.running = false;
         this.releaseNotes();
+        this.onUpdate('position');
         break;
       case SONG_POSITION:
         // Counted in sixteenth notes, as two 7-bit values.
@@ -112,9 +166,11 @@ export class ClockedPlayer {
 
   /** Silences notes if the clock disappears without a stop message. */
   checkClock(): void {
-    if (this.running && !this.isReceivingClock()) {
+    // Any message counts: a start arrives just before the first clock that follows it.
+    if (this.running && this.now() - this.lastMessageTime >= CLOCK_TIMEOUT_MS) {
       this.running = false;
       this.releaseNotes();
+      this.onUpdate('position');
     }
   }
 
@@ -132,7 +188,11 @@ export class ClockedPlayer {
     return {
       status,
       ...(target && { targetType: target.targetType, targetId: target.targetId, loop: target.loop }),
-      channels: Array.from(this.channels, ([instrument, channel]) => ({ instrument, channel: channel + 1 })),
+      channels: Array.from(this.channels, ([instrument, channel]) => ({
+        instrument,
+        channel: channel + 1,
+        muted: this.muted.has(instrument)
+      })),
       clock: {
         receiving,
         transportRunning: this.running,
@@ -155,8 +215,10 @@ export class ClockedPlayer {
       this.releaseNotes();
       this.current = this.next;
       this.next = null;
+      this.onUpdate('song');
     }
     const from = this.position;
+    if (from % TICKS_PER_UPDATE === 0) this.onUpdate('position');
     this.position += TICKS_PER_CLOCK;
     if (this.current && from >= this.current.anchor) this.playWindow(this.current, from - this.current.anchor);
   }
@@ -171,7 +233,9 @@ export class ClockedPlayer {
       events.push({ at, message: [NOTE_OFF | note.channel, note.pitch, 0] });
 
     for (const { note, start } of notesBetween(playing, playing.cursor, windowEnd)) {
-      const channel = this.channels.get(instrumentKey(note.instrument))!;
+      const key = instrumentKey(note.instrument);
+      if (this.muted.has(key)) continue;
+      const channel = this.channels.get(key)!;
       // A repeated pitch cuts off the one already sounding.
       this.active = this.active.filter((other) => {
         if (other.channel !== channel || other.pitch !== note.pitch) return true;
@@ -234,15 +298,24 @@ export class ClockedPlayer {
       if (position < this.current.anchor) this.current.anchor = 0;
       this.current.cursor = removeSwing(position - this.current.anchor, this.swingAmount());
     }
+    this.onUpdate('song');
   }
 
-  private releaseNotes(): void {
+  /** Ends every note, or only those on one channel. */
+  private releaseNotes(channel?: number): void {
+    const included = (c: number) => channel === undefined || c === channel;
     // Notes waiting to start are dropped; notes waiting to end are ended now.
-    for (const { timer, message } of this.pending.splice(0)) {
+    this.pending = this.pending.filter(({ timer, message }) => {
+      if (!included(message[0] & 0x0f)) return true;
       clearTimeout(timer);
       if ((message[0] & 0xf0) === NOTE_OFF) this.send(message);
-    }
-    for (const note of this.active.splice(0)) this.send([NOTE_OFF | note.channel, note.pitch, 0]);
+      return false;
+    });
+    this.active = this.active.filter((note) => {
+      if (!included(note.channel)) return true;
+      this.send([NOTE_OFF | note.channel, note.pitch, 0]);
+      return false;
+    });
   }
 
   private assignChannels(timeline: Timeline): void {

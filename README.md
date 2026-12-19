@@ -37,6 +37,22 @@ On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer".
 
 Live's tempo is used, not `set_tempo`. Bar lines for a mid-song launch come from `set_time_signature`. C4 is MIDI note 60, which Live shows as C3.
 
+## Jamming along
+
+Open http://localhost:8081 while the server runs. The page follows Live and shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. Pick what plays from the menu, and turn off any part you want to play yourself.
+
+Chords and the key come from the `chords` and `key` saved with each scene.
+
+## Letting Claude listen
+
+The `listen` tool records Ableton's output for a few bars and describes it: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
+
+```bash
+npm run build:native
+```
+
+The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton, and deletes the recording once it has been analysed. Nothing needs changing in Ableton.
+
 ## MCP Operations
 
 The server implements the following MCP operations:
@@ -57,11 +73,14 @@ The server implements the following MCP operations:
   - Parameters:
     - `name`: string
     - `loopIds`: array of string
+    - `chords`: array of `{ startTime, symbol }` (optional), such as `{ "startTime": 384, "symbol": "Abmaj7" }`
+    - `key`: string (optional), such as "C minor"
 - `update_scene`: Update an existing scene's name or loop collection
   - Parameters:
     - `sceneId`: string
     - `name`: string (optional)
     - `loopIds`: array of string (optional)
+    - `chords`, `key`: as above (optional)
 - `delete_scene`: Delete a scene by its ID
   - Parameters:
     - `sceneId`: string
@@ -103,6 +122,11 @@ The server implements the following MCP operations:
     - `targetId`: string
     - `loop`: boolean (optional; on by default for loops and scenes)
 - `stop`: Stop playback and release all notes
+
+### Listening
+- `listen`: Record what Ableton is playing and report how it sounds
+  - Parameters:
+    - `bars`: number from 1 to 16 (optional; 8 by default)
 
 ### State Management
 - `get_full_state`: Retrieve the complete state of the sequencer including all loops, scenes, arrangements, and global settings

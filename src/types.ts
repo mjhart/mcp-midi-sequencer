@@ -16,6 +16,13 @@ export interface Scene {
   sceneId: string;        // UUID
   name?: string;
   loopIds: string[];      // References to existing loop IDs
+  chords?: ChordChange[]; // Shown on the jam-along page
+  key?: string;           // Such as 'C minor'
+}
+
+export interface ChordChange {
+  startTime: number;      // PPQN ticks from scene start
+  symbol: string;         // Such as 'Abmaj7'
 }
 
 export interface ArrangementStep {
@@ -64,12 +71,16 @@ export interface CreateLoopParams {
 export interface CreateSceneParams {
   name?: string;
   loopIds: string[];
+  chords?: ChordChange[];
+  key?: string;
 }
 
 export interface UpdateSceneParams {
   sceneId: string;
   name?: string;
   loopIds?: string[];
+  chords?: ChordChange[];
+  key?: string;
 }
 
 export interface DeleteSceneParams {

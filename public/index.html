@@ -2,26 +2,45 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MCP Music Sequencer</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Jam along</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎹</text></svg>">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <h1>MCP Music Sequencer</h1>
-    <div class="container">
-        <div class="controls">
-            <label for="arrangement-select">Select Arrangement:</label>
-            <select id="arrangement-select">
-                <option value="">--Please choose an arrangement--</option>
-            </select>
-        </div>
-        <div id="arrangement-display">
-            <h2>Arrangement Details</h2>
-            <div id="arrangement-details">
-                <p>Select an arrangement to see its details here.</p>
+    <header>
+        <label class="picker">
+            <span class="visually-hidden">Song or section to play</span>
+            <select id="picker"></select>
+        </label>
+        <button id="stop" type="button">Stop</button>
+        <p id="message" role="status"></p>
+        <p id="tempo"></p>
+    </header>
+
+    <main>
+        <p id="where"><strong id="section"></strong> <span id="bar"></span></p>
+
+        <div id="now">
+            <h1 id="chord"></h1>
+            <div id="coming" hidden>
+                <p id="countdown"></p>
+                <p id="next-chord"></p>
             </div>
         </div>
-    </div>
-    <script src="client.js"></script>
+
+        <div id="beats" aria-hidden="true"></div>
+        <div id="keyboard" role="img"></div>
+        <div id="chart"></div>
+    </main>
+
+    <footer>
+        <p id="parts-label">Parts playing. Turn one off to play it yourself.</p>
+        <div id="parts" role="group" aria-labelledby="parts-label"></div>
+    </footer>
+    <script type="module" src="client.js"></script>
 </body>
-</html> 
+</html>

@@ -50,7 +50,9 @@ export class MusicSequencerService {
     const scene: Scene = {
       sceneId: uuidv4(),
       name: params.name,
-      loopIds: params.loopIds
+      loopIds: params.loopIds,
+      ...(params.chords && { chords: params.chords }),
+      ...(params.key && { key: params.key })
     };
 
     this.scenes.set(scene.sceneId, scene);
@@ -76,6 +78,8 @@ export class MusicSequencerService {
     if (params.name !== undefined) {
       scene.name = params.name;
     }
+    if (params.chords) scene.chords = params.chords;
+    if (params.key !== undefined) scene.key = params.key;
 
     this.scenes.set(scene.sceneId, scene);
     return scene;

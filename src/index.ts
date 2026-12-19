@@ -3,7 +3,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { MusicSequencerService } from "./services/MusicSequencerService.js";
 import { ClockedPlayer } from "./services/ClockedPlayer.js";
 import { MidiPort } from "./services/MidiPort.js";
-import { buildTimeline, ticksPerBar } from "./services/timeline.js";
+import { TICKS_PER_BEAT, TargetType, buildTimeline, ticksPerBar } from "./services/timeline.js";
+import { buildSongView } from "./services/songView.js";
+import { PositionPoint, listen } from "./listen/listen.js";
 import { z } from "zod";
 import express, { Request, Response } from 'express';
 import path from 'path';
@@ -12,13 +14,26 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 
 // Shared across requests: each request gets its own MCP server, but they all use the same state.
 const musicSequencer = new MusicSequencerService();
-const MIDI_PORT_NAME = "MCP Sequencer";
+const MIDI_PORT_NAME = process.env.MIDI_PORT_NAME || "MCP Sequencer";
 const midiPort = new MidiPort();
 const player = new ClockedPlayer(
   (message) => midiPort.send(message),
   () => musicSequencer.getFullState().swing.swingAmount
 );
 const getState = () => ({ ...musicSequencer.getFullState(), playback: player.getStatus() });
+
+const play = (targetType: TargetType, targetId: string, loop = targetType !== 'arrangement') => {
+  if (!midiPort.isOpen) throw new Error("The MIDI port is not open; see the server log");
+  const state = musicSequencer.getFullState();
+  return player.play({
+    targetType,
+    targetId,
+    loop,
+    ticksPerBar: ticksPerBar(state.timeSignature),
+    timeline: buildTimeline(state, targetType, targetId),
+    view: buildSongView(state, targetType, targetId, loop)
+  });
+};
 
 const getServer = () => {
   // Create the server with a name and version
@@ -49,21 +64,33 @@ const getServer = () => {
   });
 
   // Scene schemas
+  const ChordsSchema = z.array(z.object({
+    startTime: z.number().min(0),
+    symbol: z.string().max(20)
+  })).optional().describe("The chord changes, shown on the jam-along web page. startTime is in ticks from the start of the scene; symbol is a chord name such as Abmaj7, G7sus4 or C/E. Always include these when the scene has harmony.");
+  const KeySchema = z.string().max(30).optional().describe("The key, such as \"C minor\" or \"D dorian\".");
+
   const CreateSceneParamsSchema = z.object({
     name: z.string(),
-    loopIds: z.array(z.string())
+    loopIds: z.array(z.string()),
+    chords: ChordsSchema,
+    key: KeySchema
   });
 
   const SceneSchema = z.object({
     sceneId: z.string(),
     name: z.string(),
-    loopIds: z.array(z.string())
+    loopIds: z.array(z.string()),
+    chords: ChordsSchema,
+    key: KeySchema
   });
 
   const UpdateSceneParamsSchema = z.object({
     sceneId: z.string(),
     name: z.string().optional(),
-    loopIds: z.array(z.string()).optional()
+    loopIds: z.array(z.string()).optional(),
+    chords: ChordsSchema,
+    key: KeySchema
   });
 
   // Arrangement schemas
@@ -126,7 +153,7 @@ const getServer = () => {
     targetType: z.enum(['loop', 'scene', 'arrangement']).optional(),
     targetId: z.string().optional(),
     loop: z.boolean().optional(),
-    channels: z.array(z.object({ instrument: z.string(), channel: z.number() })),
+    channels: z.array(z.object({ instrument: z.string(), channel: z.number(), muted: z.boolean() })),
     clock: z.object({
       receiving: z.boolean(),
       transportRunning: z.boolean(),
@@ -298,15 +325,7 @@ const getServer = () => {
       outputSchema: PlaybackStatusSchema.shape
     },
     async ({ targetType, targetId, loop }) => {
-      if (!midiPort.isOpen) throw new Error("The MIDI port is not open; see the server log");
-      const state = musicSequencer.getFullState();
-      const playback = player.play({
-        targetType,
-        targetId,
-        loop: loop ?? targetType !== 'arrangement',
-        ticksPerBar: ticksPerBar(state.timeSignature),
-        timeline: buildTimeline(state, targetType, targetId)
-      });
+      const playback = play(targetType, targetId, loop);
       return { content: [{ type: "text", text: `Playback status: ${playback.status}` }], structuredContent: { ...playback } };
     }
   );
@@ -320,6 +339,24 @@ const getServer = () => {
     },
     async () => {
       return { content: [{ type: "text", text: "Playback stopped" }], structuredContent: { ...player.stop() } };
+    }
+  );
+
+  // No output schema: clients that show structured results would hide the image.
+  server.registerTool(
+    "listen",
+    {
+      description: "Records what Ableton Live is playing right now and reports how it sounds: loudness, clipping, stereo, frequency balance, each bar's level and pitches, and whether the notes sent can be heard, plus a spectrogram image. Use it to check your work after changing the music. Ableton must be playing, and it takes as long as the bars it records.",
+      inputSchema: {
+        bars: z.number().int().min(1).max(16).optional().describe("How many bars to record. Defaults to 8, and stops at 45 seconds.")
+      }
+    },
+    async ({ bars = 8 }) => {
+      const { clock } = player.getStatus();
+      if (!clock.transportRunning || !clock.bpm) throw new Error("Ableton is not playing. Ask the user to press play, then try again");
+      const beats = (bars * ticksPerBar(musicSequencer.getFullState().timeSignature)) / TICKS_PER_BEAT;
+      const { text, png } = await listen((beats * 60) / clock.bpm, () => player.getCurrent(), () => positions);
+      return { content: [{ type: "text", text }, { type: "image", data: png.toString('base64'), mimeType: "image/png" }] };
     }
   );
   return server;
@@ -347,6 +384,7 @@ app.post('/mcp', async (req: Request, res: Response) => {
       console.log('Request closed');
       transport.close();
       server.close();
+      sendLibrary();
     });
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
@@ -370,6 +408,68 @@ app.use(express.static(path.join(__dirname, '../public')));
 app.get('/api/state', (req, res) => {
   res.json(getState());
 });
+
+// Live updates for the jam-along page, as server-sent events.
+const listeners = new Set<Response>();
+const broadcast = (event: string, data: unknown) => {
+  for (const res of listeners) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+};
+const getSong = () => ({ ...player.getSongs(), channels: player.getStatus().channels, position: player.getJamPosition() });
+const getLibrary = () => {
+  const { arrangements, scenes } = musicSequencer.getFullState();
+  return [
+    ...arrangements.map((a) => ({ targetType: 'arrangement', targetId: a.arrangementId, name: a.name })),
+    ...scenes.map((s) => ({ targetType: 'scene', targetId: s.sceneId, name: s.name }))
+  ];
+};
+let lastLibrary = '[]';
+const sendLibrary = () => {
+  const library = getLibrary();
+  const json = JSON.stringify(library);
+  if (json !== lastLibrary) broadcast('library', library);
+  lastLibrary = json;
+};
+// Recent song positions, so a recording can be lined up with the notes that were sent.
+const positions: PositionPoint[] = [];
+player.onUpdate = (kind) => {
+  const { tick, running } = player.getJamPosition();
+  positions.push({ at: Date.now(), tick, running, song: player.getSongs().current });
+  if (positions.length > 2000) positions.shift();
+  if (kind === 'song') broadcast('song', getSong());
+  else broadcast('position', player.getJamPosition());
+};
+
+app.get('/api/events', (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+  res.flushHeaders();
+  res.write(`retry: 1000\nevent: library\ndata: ${JSON.stringify(getLibrary())}\n\n`);
+  res.write(`event: song\ndata: ${JSON.stringify(getSong())}\n\n`);
+  listeners.add(res);
+  req.on('close', () => listeners.delete(res));
+});
+
+// Requiring JSON means other websites can't trigger these from a visitor's browser.
+const command = <T>(route: string, schema: z.ZodType<T>, run: (body: T) => void) =>
+  app.post(route, (req, res) => {
+    const body = schema.safeParse(req.body);
+    if (!req.is('json') || !body.success) {
+      res.status(400).json({ error: 'That request was not valid' });
+      return;
+    }
+    try {
+      run(body.data);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+const PlayCommand = z.object({ targetType: z.enum(['loop', 'scene', 'arrangement']), targetId: z.string() });
+command('/api/play', PlayCommand, ({ targetType, targetId }) => play(targetType, targetId, true));
+command('/api/stop', z.object({}), () => player.stop());
+command('/api/mute', z.object({ instrument: z.string(), muted: z.boolean() }), ({ instrument, muted }) =>
+  player.setMuted(instrument, muted)
+);
 
 app.listen(port, (error) => {
   if (error) throw error;

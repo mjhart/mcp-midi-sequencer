@@ -2,6 +2,7 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { ClockedPlayer } from './ClockedPlayer.js';
 import { applySwing, buildTimeline, parsePitch, removeSwing, TargetType } from './timeline.js';
+import { buildSongView } from './songView.js';
 import { MusicSequencerService } from './MusicSequencerService.js';
 
 const CLOCK_MS = 20; // 125 bpm
@@ -53,6 +54,7 @@ function makeRig(t: { after: (fn: () => void) => void }, swing = 0) {
         advance(CLOCK_MS);
       }
     },
+    wait: advance,
     /** Fills in a tempo without moving, then restarts the log's time at 0. */
     warmUp() {
       this.clocks(25);
@@ -179,11 +181,62 @@ test('a lost clock silences notes', (t) => {
   rig.warmUp();
   rig.player.receive([0xfa]);
   rig.clocks(5);
-  rig.clocks(0);
-  (rig.player as unknown as { clockTimes: number[] }).clockTimes = [-5000];
+  rig.player.checkClock();
+  assert.equal(rig.player.getStatus().clock.transportRunning, true);
+  rig.wait(1100);
   rig.player.checkClock();
   assert.equal(rig.log.at(-1)?.split(' ').slice(1).join(' '), 'off 60 ch1');
   assert.equal(rig.player.getStatus().clock.transportRunning, false);
+});
+
+test('a clock check between a start and its first clock does not cancel the start', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 48]]), true);
+  rig.warmUp();
+  rig.wait(5000);
+  rig.player.receive([0xfa]);
+  rig.player.checkClock();
+  rig.clocks(1);
+  assert.equal(rig.player.getStatus().status, 'playing');
+  assert.equal(rig.log.length, 1);
+});
+
+test('muting one part silences it at once and leaves the rest', (t) => {
+  const rig = makeRig(t);
+  const piano = rig.loop([[60, 0, 384]], 384, 'Piano');
+  const bass = rig.loop([[36, 0, 48], [36, 96, 48]], 384, 'bass');
+  const { sceneId } = rig.service.createScene({ name: 'A', loopIds: [piano, bass] });
+  rig.play('scene', sceneId, true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(12);
+  rig.player.setMuted('piano', true);
+  rig.clocks(97);
+  assert.deepEqual(rig.log, [
+    '0 on 60 ch1', '0 on 36 ch2', '48 off 60 ch1', '48 off 36 ch2', '96 on 36 ch2', '144 off 36 ch2',
+    '384 on 36 ch2', '432 off 36 ch2'
+  ]);
+  rig.player.setMuted('piano', false);
+  assert.equal(rig.player.getStatus().channels[0].muted, false);
+});
+
+test('describes the song and reports the position within it', (t) => {
+  const rig = makeRig(t);
+  const id = rig.loop([[60, 0, 48]]);
+  const a = rig.service.createScene({ name: 'A', loopIds: [id], key: 'C minor', chords: [{ startTime: 192, symbol: 'G7' }, { startTime: 0, symbol: 'Cm' }] });
+  const { arrangementId } = rig.service.createArrangement({ name: 'Song', steps: [{ targetType: 'scene', targetId: a.sceneId, repetitions: 2 }] });
+  const view = buildSongView(rig.service.getFullState(), 'arrangement', arrangementId, true);
+  assert.deepEqual(view.sections.map((s) => [s.name, s.start, s.key, s.chords.map((c) => `${c.start} ${c.symbol}`)]), [
+    ['A', 0, 'C minor', ['0 Cm', '192 G7']], ['A', 384, 'C minor', ['384 Cm', '576 G7']]
+  ]);
+  const kinds: string[] = [];
+  rig.player.onUpdate = (kind) => kinds.push(kind);
+  rig.play('arrangement', arrangementId, true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(200); // 800 ticks into a 768-tick song
+  assert.deepEqual([rig.player.getJamPosition().tick, rig.player.getJamPosition().running], [32, true]);
+  assert.equal(kinds.filter((k) => k === 'position').length, 34);
 });
 
 test('parses pitches and rejects bad ones', () => {

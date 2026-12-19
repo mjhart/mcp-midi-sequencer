@@ -1,58 +1,287 @@
-document.addEventListener('DOMContentLoaded', () => {
-    const arrangementSelect = document.getElementById('arrangement-select');
-    const arrangementDetails = document.getElementById('arrangement-details');
+import { noteName, parseChord, parseKey, splitSymbol } from './chords.js';
 
-    let fullState = null;
+const TICKS_PER_BEAT = 96; // quarter notes, as the tempo counts them
+const GROUNDS = 5;
+const $ = (id) => document.getElementById(id);
 
-    fetch('/api/state')
-        .then(response => response.json())
-        .then(state => {
-            fullState = state;
-            populateArrangementSelector(state.arrangements);
-        })
-        .catch(error => {
-            console.error('Error fetching state:', error);
-            arrangementDetails.innerHTML = '<p>Error loading data from server.</p>';
-        });
+let song = { current: null, next: null, channels: [], position: null };
+let library = [];
+let connected = false;
+let problem = '';
+let bpm = null;
+let heard = { tick: null, at: 0 }; // the last position the server sent, and when it arrived
+let drawn = {}; // what is on screen, so each part only redraws when it changes
 
-    function populateArrangementSelector(arrangements) {
-        if (arrangements.length === 0) {
-            arrangementSelect.innerHTML = '<option>No arrangements found</option>';
-            return;
-        }
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
 
-        arrangements.forEach(arrangement => {
-            const option = document.createElement('option');
-            option.value = arrangement.arrangementId;
-            option.textContent = arrangement.name;
-            arrangementSelect.appendChild(option);
-        });
-    }
+/** Runs `draw` only when `key` differs from last time. */
+function once(name, key, draw) {
+  const json = JSON.stringify(key);
+  if (drawn[name] === json) return;
+  drawn[name] = json;
+  draw();
+}
 
-    arrangementSelect.addEventListener('change', (event) => {
-        const selectedArrangementId = event.target.value;
-        if (!selectedArrangementId) {
-            arrangementDetails.innerHTML = '<p>Select an arrangement to see its details here.</p>';
-            return;
-        }
+function chordNodes(symbol) {
+  const { root, rest } = splitSymbol(symbol);
+  return rest ? [root, el('span', { className: 'quality', textContent: rest })] : [root];
+}
 
-        const selectedArrangement = fullState.arrangements.find(a => a.arrangementId === selectedArrangementId);
-        displayArrangementDetails(selectedArrangement);
+// Server updates
+
+function takePosition(position) {
+  song.position = position;
+  if (position.bpm) bpm = position.bpm;
+  heard = { tick: position.tick, at: performance.now() };
+}
+
+const events = new EventSource('/api/events');
+events.onopen = () => { connected = true; };
+events.onerror = () => { connected = false; };
+events.addEventListener('library', (e) => { library = JSON.parse(e.data); });
+events.addEventListener('song', (e) => {
+  song = JSON.parse(e.data);
+  takePosition(song.position);
+});
+events.addEventListener('position', (e) => takePosition(JSON.parse(e.data)));
+
+async function send(route, body) {
+  try {
+    const res = await fetch(route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
     });
+    problem = res.ok ? '' : (await res.json()).error;
+  } catch {
+    problem = "Couldn't reach the sequencer. Check that it's running.";
+  }
+}
 
-    function displayArrangementDetails(arrangement) {
-        if (!arrangement) {
-            arrangementDetails.innerHTML = '<p>Arrangement not found.</p>';
-            return;
-        }
+// Where we are in the song
 
-        let html = `<h3>${arrangement.name}</h3>`;
-        html += '<ul>';
-        arrangement.steps.forEach(step => {
-            html += `<li>Repetitions: ${step.repetitions}</li>`;
-        });
-        html += '</ul>';
+function tickNow() {
+  const { current, position } = song;
+  if (!current || heard.tick === null) return null;
+  let tick = heard.tick;
+  if (position.running && bpm) {
+    // Run on between updates, but never more than a beat past the last one.
+    const beats = ((performance.now() - heard.at) / 60000) * bpm;
+    tick += Math.min(beats, 1) * TICKS_PER_BEAT;
+  }
+  if (tick < current.length) return tick;
+  return current.loop ? tick % current.length : current.length;
+}
 
-        arrangementDetails.innerHTML = html;
+/** The chord at a tick and the next different one, looking round the loop if there is one. */
+function chordsAt(view, tick) {
+  const all = view.sections.flatMap((s) => s.chords);
+  let index = all.findLastIndex((c) => c.start <= tick);
+  // A section without its own first chord keeps showing nothing rather than the last section's chord.
+  const section = view.sections.find((s) => tick >= s.start && tick < s.start + s.length);
+  const now = index >= 0 && section && all[index].start >= section.start ? all[index] : null;
+  for (let i = 1; i <= all.length; i++) {
+    const wrapped = index + i >= all.length;
+    if (wrapped && !view.loop) break;
+    const chord = all[(index + i) % all.length];
+    if (chord.symbol === now?.symbol) continue;
+    return { now, next: chord, wait: chord.start - tick + (wrapped ? view.length : 0) };
+  }
+  return { now, next: null, wait: 0 };
+}
+
+// Drawing
+
+function drawKeyboard() {
+  const octaves = window.innerWidth < 760 ? 1 : 2;
+  once('keys', octaves, () => {
+    const keys = el('div', { className: 'keys' });
+    const whites = octaves * 7;
+    let white = 0;
+    for (let i = 0; i < octaves * 12; i++) {
+      const black = [1, 3, 6, 8, 10].includes(i % 12);
+      const key = el('div', { className: `key ${black ? 'black' : 'white'}` }, el('span'));
+      key.dataset.pitch = i % 12;
+      const width = 100 / whites;
+      key.style.width = `${black ? width * 0.62 : width}%`;
+      key.style.left = `${black ? white * width - width * 0.31 : white * width}%`;
+      if (!black) white++;
+      keys.append(key);
     }
-}); 
+    $('keyboard').replaceChildren(keys);
+    delete drawn.tones;
+  });
+}
+
+function drawTones(chord, next, key) {
+  once('tones', [chord, next, key], () => {
+    const now = chord && parseChord(chord);
+    const soon = next && parseChord(next);
+    const scale = parseKey(key);
+    const flats = scale ? scale.flats : /^[A-G]b|^[CFG]m|^F/.test(chord ?? '');
+    for (const node of document.querySelectorAll('.key')) {
+      const pitch = Number(node.dataset.pitch);
+      node.classList.toggle('tone', Boolean(now?.tones.includes(pitch)));
+      node.classList.toggle('root', now?.bass === pitch);
+      node.classList.toggle('scale', Boolean(scale?.scale.includes(pitch)));
+      node.classList.toggle('soon', Boolean(soon?.tones.includes(pitch)));
+      node.firstChild.textContent = noteName(pitch, flats);
+    }
+    const names = now?.tones.map((t) => noteName(t, flats)).join(', ');
+    $('keyboard').setAttribute('aria-label', names ? `Notes in this chord: ${names}` : 'Keyboard');
+  });
+}
+
+function drawChart(view, sectionIndex, bar) {
+  const count = view.sections.length;
+  const following = sectionIndex + 1 < count ? sectionIndex + 1 : view.loop ? 0 : -1;
+  const shown = [sectionIndex, following].filter((i, n, list) => i >= 0 && list.indexOf(i) === n);
+  once('chart', [view, shown], () => {
+    $('chart').replaceChildren(...shown.map((index, n) => {
+      const section = view.sections[index];
+      const bars = el('ol', { className: 'bars' });
+      for (let b = 0; b < Math.min(Math.ceil(section.length / view.ticksPerBar), 64); b++) {
+        const from = section.start + b * view.ticksPerBar;
+        const chords = section.chords.filter((c) => c.start >= from && c.start < from + view.ticksPerBar);
+        bars.append(el('li', {}, ...chords.map((c) => {
+          const { root, rest } = splitSymbol(c.symbol);
+          return el('span', { textContent: root + rest });
+        })));
+      }
+      const title = el('h2', { textContent: n === 0 ? section.name : `Then ${section.name}` });
+      return el('section', { className: n === 0 ? 'current' : '' }, title, bars);
+    }));
+    delete drawn.chartBar;
+  });
+  once('chartBar', bar, () => {
+    document.querySelectorAll('#chart .current li').forEach((li, i) => li.classList.toggle('on', i === bar));
+  });
+}
+
+function statusMessage() {
+  if (!connected) return 'Reconnecting to the sequencer';
+  if (problem) return problem;
+  if (song.next) return `${song.next.title} starts at the next bar`;
+  if (song.current && !song.position.running) return 'Press play in Ableton to start';
+  if (song.position?.status === 'finished') return 'Finished';
+  return '';
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  const view = song.current;
+  const running = Boolean(song.position?.running);
+
+  once('message', statusMessage(), () => { $('message').textContent = statusMessage(); });
+  once('tempo', [bpm, running], () => { $('tempo').textContent = bpm ? `${Math.round(bpm)} bpm` : ''; });
+
+  const selected = song.next ?? song.current;
+  once('picker', [library, selected?.targetType, selected?.targetId, selected?.title], () => {
+    const options = library.map((item, i) => el('option', { value: i, textContent: item.name || 'Untitled' }));
+    const index = library.findIndex((i) => i.targetType === selected?.targetType && i.targetId === selected?.targetId);
+    if (index < 0) {
+      const text = selected ? selected.title : library.length ? 'Choose something to play' : 'Nothing to play yet';
+      options.unshift(el('option', { value: '', textContent: text, disabled: true }));
+    }
+    $('picker').replaceChildren(...options);
+    $('picker').value = index < 0 ? '' : String(index);
+    $('stop').disabled = !selected;
+  });
+  once('parts', [view?.instruments, song.channels], () => {
+    const parts = song.channels.filter((c) => view?.instruments.includes(c.instrument));
+    // Keep the buttons themselves, so keyboard focus survives a toggle.
+    const existing = new Map([...$('parts').children].map((b) => [b.dataset.instrument, b]));
+    const buttons = parts.map(({ instrument, muted }) => {
+      const button = existing.get(instrument) ?? el('button', {
+        type: 'button',
+        textContent: instrument,
+        onclick: () => send('/api/mute', { instrument, muted: button.getAttribute('aria-pressed') === 'true' })
+      });
+      button.dataset.instrument = instrument;
+      button.setAttribute('aria-pressed', String(!muted));
+      return button;
+    });
+    if (buttons.length !== existing.size || buttons.some((b, i) => $('parts').children[i] !== b)) $('parts').replaceChildren(...buttons);
+    document.querySelector('footer').hidden = parts.length === 0;
+  });
+  drawKeyboard();
+
+  const tick = tickNow();
+  const sectionIndex = view ? Math.max(0, view.sections.findLastIndex((s) => s.start <= (tick ?? 0))) : -1;
+  const section = view?.sections[sectionIndex];
+  $('where').hidden = $('beats').hidden = $('chart').hidden = !section;
+  if (!section) {
+    once('chord', 'empty', () => {
+      $('chord').className = 'message';
+      $('chord').textContent = library.length ? 'Choose a song above, then press play in Ableton.' : 'Ask Claude to write a loop, and it will show up here.';
+    });
+    $('coming').hidden = true;
+    drawTones(null, null, null);
+    document.body.dataset.ground = 0;
+    return;
+  }
+
+  // Each section name keeps its own ground color.
+  const names = [...new Set(view.sections.map((s) => s.name))];
+  document.body.dataset.ground = names.indexOf(section.name) % GROUNDS;
+
+  const at = tick ?? 0;
+  const bar = Math.floor((at - section.start) / view.ticksPerBar);
+  const bars = Math.ceil(section.length / view.ticksPerBar);
+  const ticksPerPulse = view.ticksPerBar / view.beatsPerBar;
+  const pulse = Math.floor(((at - section.start) % view.ticksPerBar) / ticksPerPulse);
+  once('where', [section.name, bar, bars], () => {
+    $('section').textContent = section.name;
+    $('bar').textContent = `bar ${Math.min(bar + 1, bars)} of ${bars}`;
+  });
+  once('beats', [view.beatsPerBar, running && tick !== null ? pulse : -1], () => {
+    if ($('beats').childElementCount !== view.beatsPerBar) {
+      $('beats').replaceChildren(...Array.from({ length: view.beatsPerBar }, () => el('span')));
+    }
+    [...$('beats').children].forEach((beat, i) => beat.classList.toggle('on', running && tick !== null && i === pulse));
+  });
+
+  const { now, next, wait } = chordsAt(view, at);
+  once('chord', now?.symbol ?? null, () => {
+    $('chord').className = now ? '' : 'message';
+    $('chord').replaceChildren(...(now ? chordNodes(now.symbol) : ['No chords saved for this section. Ask Claude to add them.']));
+  });
+  const beatsLeft = Math.max(1, Math.ceil(wait / ticksPerPulse));
+  $('coming').hidden = !next;
+  once('next', next?.symbol ?? null, () => { $('next-chord').replaceChildren(...(next ? chordNodes(next.symbol) : [])); });
+  once('countdown', beatsLeft, () => { $('countdown').textContent = `in ${beatsLeft} ${beatsLeft === 1 ? 'beat' : 'beats'}`; });
+
+  drawTones(now?.symbol ?? null, next && running && beatsLeft === 1 ? next.symbol : null, section.key ?? null);
+  drawChart(view, sectionIndex, tick === null ? -1 : bar);
+  keepAwake(running);
+}
+
+// Keep the screen on while playing, where the browser allows it.
+let wakeLock = null;
+async function keepAwake(wanted) {
+  if (wanted === Boolean(wakeLock) || !navigator.wakeLock || document.hidden) return;
+  if (!wanted) {
+    wakeLock.release?.();
+    wakeLock = null;
+    return;
+  }
+  wakeLock = {}; // claimed, so the next frame doesn't ask again
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch {
+    // Not allowed here; the screen follows its normal settings.
+  }
+}
+
+$('picker').addEventListener('change', (e) => {
+  const { targetType, targetId } = library[e.target.value];
+  send('/api/play', { targetType, targetId });
+});
+$('stop').addEventListener('click', () => send('/api/stop', {}));
+
+draw();

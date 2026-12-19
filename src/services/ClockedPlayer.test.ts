@@ -1,0 +1,201 @@
+import { test, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { ClockedPlayer } from './ClockedPlayer.js';
+import { applySwing, buildTimeline, parsePitch, removeSwing, TargetType } from './timeline.js';
+import { MusicSequencerService } from './MusicSequencerService.js';
+
+const CLOCK_MS = 20; // 125 bpm
+
+type Note = [pitch: number, startTime: number, duration: number];
+
+/** Drives the player with a fake clock and records what it sends, in ticks since the rig was made. */
+function makeRig(t: { after: (fn: () => void) => void }, swing = 0) {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => mock.timers.reset());
+  let time = 0;
+  const log: string[] = [];
+  const service = new MusicSequencerService();
+  const player = new ClockedPlayer(
+    ([status, pitch]) => {
+      const kind = (status & 0xf0) === 0x90 ? 'on' : 'off';
+      log.push(`${Math.round(time / (CLOCK_MS / 4))} ${kind} ${pitch} ch${(status & 0x0f) + 1}`);
+    },
+    () => swing,
+    () => time
+  );
+  const advance = (ms: number) => {
+    for (let i = 0; i < ms; i++) {
+      time++;
+      mock.timers.tick(1);
+    }
+  };
+  return {
+    service,
+    player,
+    log,
+    loop: (notes: Note[], length = 384, instrument = 'piano') =>
+      service.createLoop({
+        instrument,
+        length,
+        notes: notes.map(([pitch, startTime, duration]) => ({ pitch, startTime, duration, velocity: 100 }))
+      }).loopId,
+    play: (targetType: TargetType, targetId: string, loop: boolean) =>
+      player.play({
+        targetType,
+        targetId,
+        loop,
+        ticksPerBar: 384,
+        timeline: buildTimeline(service.getFullState(), targetType, targetId)
+      }),
+    clocks: (count: number) => {
+      for (let i = 0; i < count; i++) {
+        player.receive([0xf8]);
+        advance(CLOCK_MS);
+      }
+    },
+    /** Fills in a tempo without moving, then restarts the log's time at 0. */
+    warmUp() {
+      this.clocks(25);
+      time = 0;
+      (player as unknown as { clockTimes: number[] }).clockTimes = Array.from({ length: 25 }, (_, i) => (i - 25) * CLOCK_MS);
+    }
+  };
+}
+
+test('waits for the transport, then loops in time with the clock', (t) => {
+  const rig = makeRig(t);
+  const id = rig.loop([[60, 0, 48], [64, 96, 48]], 192);
+  assert.equal(rig.play('loop', id, true).status, 'waiting_for_clock');
+  rig.warmUp();
+  assert.equal(rig.player.getStatus().status, 'waiting_for_transport');
+  assert.deepEqual(rig.log, []);
+  rig.player.receive([0xfa]);
+  rig.clocks(60);
+  assert.equal(rig.player.getStatus().status, 'playing');
+  assert.equal(rig.player.getStatus().clock.bpm, 125);
+  assert.deepEqual(rig.log, [
+    '0 on 60 ch1', '48 off 60 ch1', '96 on 64 ch1', '144 off 64 ch1', '192 on 60 ch1'
+  ]);
+});
+
+test('places notes that fall between clocks', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 2, 5], [62, 9, 10]]), false);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(10);
+  assert.deepEqual(rig.log, ['2 on 60 ch1', '7 off 60 ch1', '9 on 62 ch1', '19 off 62 ch1']);
+});
+
+test('stopping the transport releases notes; continue resumes from the same place', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 96], [64, 96, 48]]), true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(12);
+  rig.player.receive([0xfc]);
+  rig.clocks(12);
+  rig.player.receive([0xfb]);
+  rig.clocks(13);
+  assert.deepEqual(rig.log, ['0 on 60 ch1', '48 off 60 ch1', '144 on 64 ch1']);
+});
+
+test('follows song position', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 24], [64, 96, 24], [67, 288, 24]]), false);
+  rig.warmUp();
+  rig.player.receive([0xf2, 12, 0]); // 12 sixteenths = beat 3
+  rig.player.receive([0xfb]);
+  rig.clocks(10);
+  assert.deepEqual(rig.log, ['0 on 67 ch1', '24 off 67 ch1']);
+});
+
+test('a new target takes over at the next bar', (t) => {
+  const rig = makeRig(t);
+  const first = rig.loop([[60, 0, 384]]);
+  const second = rig.loop([[72, 0, 48]]);
+  rig.play('loop', first, true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(30);
+  assert.equal(rig.play('loop', second, true).status, 'waiting_for_next_bar');
+  rig.clocks(67);
+  assert.deepEqual(rig.log, ['0 on 60 ch1', '384 off 60 ch1', '384 on 72 ch1']);
+});
+
+test('an arrangement repeats its steps, fills scenes and finishes', (t) => {
+  const rig = makeRig(t);
+  const bass = rig.loop([[36, 0, 24]], 96, 'bass');
+  const lead = rig.loop([[72, 0, 24]], 192, 'lead');
+  const { sceneId } = rig.service.createScene({ name: 'A', loopIds: [bass, lead] });
+  const { arrangementId } = rig.service.createArrangement({
+    name: 'Song',
+    steps: [
+      { targetType: 'scene', targetId: sceneId, repetitions: 1 },
+      { targetType: 'loop', targetId: bass, repetitions: 2 }
+    ]
+  });
+  rig.play('arrangement', arrangementId, false);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(150);
+  assert.deepEqual(rig.log.filter((line) => line.includes(' on ')), [
+    '0 on 36 ch1', '0 on 72 ch2', '96 on 36 ch1', '192 on 36 ch1', '288 on 36 ch1'
+  ]);
+  assert.equal(rig.log.filter((line) => line.includes(' off ')).length, 5);
+  assert.equal(rig.player.getStatus().status, 'finished');
+});
+
+test('swing delays off-beat eighths', (t) => {
+  const rig = makeRig(t, 1);
+  rig.play('loop', rig.loop([[60, 0, 24], [62, 48, 24], [64, 96, 24]]), false);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(40);
+  assert.deepEqual(rig.log.filter((line) => line.includes(' on ')), ['0 on 60 ch1', '64 on 62 ch1', '96 on 64 ch1']);
+  for (let tick = 0; tick < 200; tick += 0.5) {
+    assert.ok(Math.abs(removeSwing(applySwing(tick, 0.7), 0.7) - tick) < 1e-9);
+  }
+});
+
+test('back-to-back and overlapping notes of one pitch never stick', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 96], [60, 48, 96], [60, 144, 48]], 192), true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(49);
+  rig.player.stop();
+  let sounding = 0;
+  for (const line of rig.log) {
+    sounding += line.includes(' on ') ? 1 : -1;
+    assert.ok(sounding === 0 || sounding === 1, rig.log.join('\n'));
+  }
+  assert.equal(sounding, 0);
+});
+
+test('a lost clock silences notes', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 384]]), true);
+  rig.warmUp();
+  rig.player.receive([0xfa]);
+  rig.clocks(5);
+  rig.clocks(0);
+  (rig.player as unknown as { clockTimes: number[] }).clockTimes = [-5000];
+  rig.player.checkClock();
+  assert.equal(rig.log.at(-1)?.split(' ').slice(1).join(' '), 'off 60 ch1');
+  assert.equal(rig.player.getStatus().clock.transportRunning, false);
+});
+
+test('parses pitches and rejects bad ones', () => {
+  assert.deepEqual(['C4', 'F#3', 'Bb2', 'C-1', '60', 127].map(parsePitch), [60, 54, 46, 0, 60, 127]);
+  for (const bad of ['H4', 'kick', '', 128, -1, 60.5]) assert.throws(() => parsePitch(bad), /Invalid pitch/);
+});
+
+test('rejects arrangements that cannot be played', () => {
+  const service = new MusicSequencerService();
+  const { loopId } = service.createLoop({ instrument: 'p', length: 96, notes: [{ pitch: 60, velocity: 1, startTime: 0, duration: 1 }] });
+  for (const repetitions of [0, 1.5, 1e9]) {
+    const { arrangementId } = service.createArrangement({ name: 'x', steps: [{ targetType: 'loop', targetId: loopId, repetitions }] });
+    assert.throws(() => buildTimeline(service.getFullState(), 'arrangement', arrangementId), /repetitions/);
+  }
+});

@@ -24,7 +24,18 @@ Start the server:
 npm start
 ```
 
-The server will listen on port 3000 by default. You can change this by setting the `PORT` environment variable.
+The server will listen on port 8081 by default, with the MCP endpoint at `/mcp`. You can change this by setting the `PORT` environment variable.
+
+## Playing through Ableton Live
+
+On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer". Notes go out through it, and playback follows the MIDI clock and transport that Live sends back.
+
+1. Start the server.
+2. In Live, open Settings > Link, Tempo & MIDI. Under MIDI Ports, turn on **Track** for the "MCP Sequencer" input and **Sync** for the "MCP Sequencer" output. Leave Sync off for the input. In the output port's options, use the **Song** MIDI Clock Type so playback follows jumps in the arrangement.
+3. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, listed in the `play` result.
+4. Call `play`, then press play in Live.
+
+Live's tempo is used, not `set_tempo`. Bar lines for a mid-song launch come from `set_time_signature`. C4 is MIDI note 60, which Live shows as C3.
 
 ## MCP Operations
 
@@ -85,6 +96,14 @@ The server implements the following MCP operations:
   - Parameters:
     - `bpm`: positive number
 
+### Playback
+- `play`: Play a loop, scene or arrangement in time with the MIDI clock. It starts at the next bar, or when the transport starts
+  - Parameters:
+    - `targetType`: 'loop' | 'scene' | 'arrangement'
+    - `targetId`: string
+    - `loop`: boolean (optional; on by default for loops and scenes)
+- `stop`: Stop playback and release all notes
+
 ### State Management
 - `get_full_state`: Retrieve the complete state of the sequencer including all loops, scenes, arrangements, and global settings
   - Returns:
@@ -94,6 +113,7 @@ The server implements the following MCP operations:
     - `swing`: swing settings
     - `timeSignature`: time signature settings
     - `tempo`: tempo settings
+    - `playback`: playback status, MIDI channels, and the clock being received
 
 ## Example MCP Request
 
@@ -165,6 +185,12 @@ Run in development mode:
 
 ```bash
 npm run dev
+```
+
+Run the tests:
+
+```bash
+npm test
 ```
 
 ## License

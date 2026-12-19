@@ -1,6 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { MusicSequencerService } from "./services/MusicSequencerService.js";
+import { ClockedPlayer } from "./services/ClockedPlayer.js";
+import { MidiPort } from "./services/MidiPort.js";
+import { buildTimeline, ticksPerBar } from "./services/timeline.js";
 import { z } from "zod";
 import express, { Request, Response } from 'express';
 import path from 'path';
@@ -9,6 +12,13 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 
 // Shared across requests: each request gets its own MCP server, but they all use the same state.
 const musicSequencer = new MusicSequencerService();
+const MIDI_PORT_NAME = "MCP Sequencer";
+const midiPort = new MidiPort();
+const player = new ClockedPlayer(
+  (message) => midiPort.send(message),
+  () => musicSequencer.getFullState().swing.swingAmount
+);
+const getState = () => ({ ...musicSequencer.getFullState(), playback: player.getStatus() });
 
 const getServer = () => {
   // Create the server with a name and version
@@ -104,6 +114,27 @@ const getServer = () => {
     bpm: z.number().positive()
   });
 
+  // Playback schemas
+  const PlayParamsSchema = z.object({
+    targetType: z.enum(['loop', 'scene', 'arrangement']),
+    targetId: z.string(),
+    loop: z.boolean().optional().describe("Repeat until stopped. Defaults to true for loops and scenes, false for arrangements.")
+  });
+
+  const PlaybackStatusSchema = z.object({
+    status: z.enum(['stopped', 'waiting_for_clock', 'waiting_for_transport', 'waiting_for_next_bar', 'playing', 'finished']),
+    targetType: z.enum(['loop', 'scene', 'arrangement']).optional(),
+    targetId: z.string().optional(),
+    loop: z.boolean().optional(),
+    channels: z.array(z.object({ instrument: z.string(), channel: z.number() })),
+    clock: z.object({
+      receiving: z.boolean(),
+      transportRunning: z.boolean(),
+      bpm: z.number().nullable(),
+      positionInBeats: z.number()
+    })
+  });
+
   // Full state schema
   const FullStateSchema = z.object({
     loops: z.array(LoopSchema),
@@ -111,14 +142,15 @@ const getServer = () => {
     arrangements: z.array(ArrangementSchema),
     swing: SwingSettingsSchema,
     timeSignature: TimeSignatureSettingsSchema,
-    tempo: TempoSettingsSchema
+    tempo: TempoSettingsSchema,
+    playback: PlaybackStatusSchema
   });
 
   // Tool definitions
   server.registerTool(
     "create_loop",
     {
-      description: "Creates a new immutable musical loop with specified notes. All notes must be within the loop's length.",
+      description: "Creates a new immutable musical loop with specified notes. All notes must be within the loop's length. Times are in ticks, 96 per quarter note, so a 4/4 bar is 384. Pitch is a MIDI number or a note name, where C4 is 60. Each instrument name plays on its own MIDI channel.",
       inputSchema: CreateLoopParamsSchema.shape,
       outputSchema: LoopSchema.shape
     },
@@ -235,7 +267,7 @@ const getServer = () => {
   server.registerTool(
     "set_tempo",
     {
-      description: "Sets the global tempo in BPM.",
+      description: "Sets the stored tempo in BPM. Playback ignores it and follows the tempo of the MIDI clock source, such as Ableton Live.",
       inputSchema: TempoSettingsSchema.shape,
       outputSchema: TempoSettingsSchema.shape
     },
@@ -248,13 +280,46 @@ const getServer = () => {
   server.registerTool(
     "get_full_state",
     {
-      description: "Retrieves the complete state of the sequencer including all loops, scenes, arrangements, and global settings.",
+      description: "Retrieves the complete state of the sequencer including all loops, scenes, arrangements, global settings, and playback and MIDI clock status.",
       inputSchema: z.object({}).shape,
       outputSchema: FullStateSchema.shape
     },
     async () => {
-      const state = musicSequencer.getFullState();
+      const state = getState();
       return { content: [{ type: "text", text: "Full state retrieved" }], structuredContent: state as unknown as { [x: string]: unknown } };
+    }
+  );
+
+  server.registerTool(
+    "play",
+    {
+      description: "Plays a loop, scene or arrangement to the \"MCP Sequencer\" MIDI port, following the MIDI clock and transport of an app such as Ableton Live. Starts at the next bar if that transport is running, otherwise when the user presses play there. Replaces whatever is playing. Later edits to a scene or arrangement are heard after calling play again.",
+      inputSchema: PlayParamsSchema.shape,
+      outputSchema: PlaybackStatusSchema.shape
+    },
+    async ({ targetType, targetId, loop }) => {
+      if (!midiPort.isOpen) throw new Error("The MIDI port is not open; see the server log");
+      const state = musicSequencer.getFullState();
+      const playback = player.play({
+        targetType,
+        targetId,
+        loop: loop ?? targetType !== 'arrangement',
+        ticksPerBar: ticksPerBar(state.timeSignature),
+        timeline: buildTimeline(state, targetType, targetId)
+      });
+      return { content: [{ type: "text", text: `Playback status: ${playback.status}` }], structuredContent: { ...playback } };
+    }
+  );
+
+  server.registerTool(
+    "stop",
+    {
+      description: "Stops the sequencer's playback and releases all notes. It does not stop the transport of the app sending the clock.",
+      inputSchema: z.object({}).shape,
+      outputSchema: PlaybackStatusSchema.shape
+    },
+    async () => {
+      return { content: [{ type: "text", text: "Playback stopped" }], structuredContent: { ...player.stop() } };
     }
   );
   return server;
@@ -303,12 +368,29 @@ app.post('/mcp', async (req: Request, res: Response) => {
 app.use(express.static(path.join(__dirname, '../public')));
 
 app.get('/api/state', (req, res) => {
-  res.json(musicSequencer.getFullState());
+  res.json(getState());
 });
 
-app.listen(port, () => {
+app.listen(port, (error) => {
+  if (error) throw error;
   console.log(`HTTP server listening on http://localhost:${port}`);
+  try {
+    midiPort.open(MIDI_PORT_NAME, (message) => player.receive(message));
+    console.log(`MIDI port "${MIDI_PORT_NAME}" is open`);
+  } catch (midiError) {
+    console.error('Could not open the MIDI port, so playback is unavailable:', midiError);
+  }
 });
+
+setInterval(() => player.checkClock(), 250).unref();
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    player.stop();
+    midiPort.close();
+    process.exit(0);
+  });
+}
 
 export * from './types.js';
 export * from './services/MusicSequencerService.js';

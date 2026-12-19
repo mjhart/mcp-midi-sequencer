@@ -7,6 +7,7 @@ import {
   SetSwingParams, SetTimeSignatureParams, SetTempoParams,
   FullState
 } from '../types.js';
+import { parsePitch } from './timeline.js';
 
 export class MusicSequencerService {
   private loops: Map<string, Loop> = new Map();
@@ -20,6 +21,7 @@ export class MusicSequencerService {
   createLoop(params: CreateLoopParams): Loop {
     // Validate notes are within loop length
     for (const note of params.notes) {
+      parsePitch(note.pitch); // throws if it can't be played
       if (note.startTime < 0 || note.startTime + note.duration > params.length) {
         throw new Error('Note timing must be within loop length');
       }

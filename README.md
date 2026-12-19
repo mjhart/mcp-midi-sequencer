@@ -34,6 +34,8 @@ On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer".
 2. In Live, open Settings > Link, Tempo & MIDI. Under MIDI Ports, turn on **Track** and **Sync** for the "MCP Sequencer" input.
 3. Turn off **Link** if it is on, then turn on **EXT** at the left of Live's control bar. Live's own play button and tempo do nothing while EXT is on.
 4. On a MIDI track with an instrument, set MIDI From to "MCP Sequencer" and Monitor to **In**. Each instrument name gets its own MIDI channel, given in the `create_loop` result. Reuse a name exactly to keep using its channel.
+
+   You set up the instruments and their channels in Live; the server can't see them. Tell Claude what you have, such as "piano on channel 1, drums on 10", and it will use those. If you haven't said, the server tells it to ask before playing anything. The web page shows each instrument's channel.
 5. Call `play`, or press Play on the web page.
 
 Step 3 is only needed if Live has clips, a metronome or synced effects that should keep time with the sequencer. Notes play either way. C4 is MIDI note 60, which Live shows as C3.
@@ -78,6 +80,10 @@ The server implements the following MCP operations:
 - `get_loop`: Retrieve one loop with its notes
   - Parameters:
     - `loopId`: string
+- `set_channel`: Set the MIDI channel an instrument is sent on, to match the DAW
+  - Parameters:
+    - `instrument`: string
+    - `channel`: number from 1 to 16
 - `delete_loop`: Delete a loop that no scene or arrangement uses. Its MIDI channel becomes free if no other loop has the same instrument
   - Parameters:
     - `loopId`: string

@@ -244,8 +244,13 @@ footer { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; 
     cursor: pointer;
 }
 
-#parts button::first-letter { text-transform: uppercase; }
-#parts button[aria-pressed="false"] { background: transparent; color: var(--ink); border-style: dashed; text-decoration: line-through; }
+#parts .name { display: inline-block; }
+#parts .name::first-letter { text-transform: uppercase; }
+#parts .channel { margin-left: 0.25rem; font-weight: 400; }
+#other-channels { color: var(--ink-soft); }
+#other-channels:empty { display: none; }
+#parts button[aria-pressed="false"] { background: transparent; color: var(--ink); border-style: dashed; }
+#parts button[aria-pressed="false"] .name { text-decoration: line-through; }
 
 @media (max-width: 760px) {
     #chart section { grid-template-columns: 1fr; gap: 0.25rem; }

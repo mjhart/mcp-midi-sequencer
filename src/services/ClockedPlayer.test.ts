@@ -253,3 +253,17 @@ test('keeps channels steady, and gives a freed one to the next new instrument', 
   for (let i = 0; i < 13; i++) restored.reserveChannel(`part ${i}`);
   assert.throws(() => restored.reserveChannel('one more'), /Reuse one of these names/);
 });
+
+test('moving an instrument to another channel ends its notes and takes the rest with it', (t) => {
+  const rig = makeRig(t);
+  const id = rig.loop([[60, 0, 96], [62, 96, 48]], 384, 'Drums');
+  rig.play('loop', id, false);
+  rig.player.start();
+  rig.clocks(12);
+  rig.player.setChannel('drums', 10);
+  rig.clocks(40);
+  assert.deepEqual(rig.log.slice(0, 5), ['0 start', '0 on 60 ch1', '48 off 60 ch1', '96 on 62 ch10', '144 off 62 ch10']);
+  rig.player.reserveChannel('bass');
+  assert.throws(() => rig.player.setChannel('bass', 10), /already belongs to "drums"/);
+  assert.equal(rig.player.getChannel('bass'), 1);
+});

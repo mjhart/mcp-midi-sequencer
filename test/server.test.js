@@ -43,7 +43,7 @@ async function startServer(t) {
     if (isError) throw new Error(text);
     return text;
   };
-  return { call, songFile };
+  return { call, client, songFile };
 }
 
 const idIn = (text) => /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/.exec(text)[0];
@@ -65,7 +65,7 @@ test('a song can be built and played from the text of each reply alone', async (
 
   const state = await call('get_full_state');
   for (const made of [piano, bass, scene, arrangement]) assert.ok(state.includes(idIn(made)), state);
-  assert.match(state, /97 BPM\nMIDI channels: 1 piano, 2 synth bass\n/);
+  assert.match(state, /97 BPM\nMIDI channels .*: 1 piano, 2 synth bass\n/);
   assert.match(state, /"Verse", 768 ticks \(2 bars\), C minor/);
   assert.match(state, /0 Cm/);
   assert.doesNotMatch(state, /velocity/);
@@ -84,9 +84,20 @@ test('loops in use are kept, and deleting the last one frees its channel', async
   await call('delete_loop', { loopId: bass });
   await assert.rejects(call('get_loop', { loopId: bass }), /does not exist/);
   const state = await call('get_full_state');
-  assert.match(state, /Playback: stopped, 120 BPM\nMIDI channels: 1 piano\n/);
+  assert.match(state, /Playback: stopped, 120 BPM\nMIDI channels .*: 1 piano\n/);
   assert.ok(state.includes(scene));
   assert.match(await call('create_loop', { instrument: 'pad', length: 384, notes: [note] }), /MIDI channel 2/);
   await new Promise((resolve) => setTimeout(resolve, 600)); // saves are held back briefly
   assert.deepEqual(JSON.parse(readFileSync(songFile, 'utf8')).instruments, ['piano', 'pad']);
+});
+
+test('agents are told that the user sets up the instruments, and can match their channels', async (t) => {
+  const { call, client } = await startServer(t);
+  assert.match(client.getInstructions(), /user is responsible for setting up an instrument/);
+  const { tools } = await client.listTools();
+  for (const name of ['play', 'listen']) assert.match(tools.find((tool) => tool.name === name).description, /wait for their answer/);
+  await call('create_loop', { instrument: 'drums', length: 384, notes: [note] });
+  assert.match(await call('set_channel', { instrument: 'drums', channel: 10 }), /MIDI channel 10/);
+  assert.match(await call('get_full_state'), /: 10 drums\n/);
+  await assert.rejects(call('set_channel', { instrument: 'pad', channel: 10 }), /already belongs to "drums"/);
 });

@@ -97,12 +97,19 @@ const stop = () => {
 // Ableton's own lower limit, and as fast as is ever useful.
 const [MIN_BPM, MAX_BPM] = [20, 400];
 
+// Clients may not pass these on to the agent, so the descriptions of the tools that need it say it too.
+const INSTRUCTIONS = `This sequencer only sends MIDI. The sound comes from the user's DAW, such as Ableton Live, and the user is responsible for setting up an instrument there for each MIDI channel. You can't see or change that setup. The instrument names and channels in get_full_state only show where the sequencer sends notes, not what the DAW has there.
+
+- If the user has told you which instruments are set up and on which channels, go ahead and use those. Give loops those instruments, and use set_channel where a channel differs from what the user said. If the piece needs something else, you can ask the user to add an instrument or change the mapping; don't use it until they say it is ready.
+- If the user hasn't told you about any instruments, ask before calling play or listen. List the instruments you want with a MIDI channel for each, ask the user to set them up, and wait for their answer. You can write loops and scenes in the meantime.`;
+const NEEDS_SETUP = "Only use this once the user has told you which instruments are set up in their DAW and on which MIDI channels. If they haven't, ask them to set up the ones you need, with a channel for each, and wait for their answer.";
+
 const getServer = () => {
   // Create the server with a name and version
   const server = new McpServer({
     name: "MidiSequencer",
     version: "1.0.0"
-  });
+  }, { instructions: INSTRUCTIONS });
 
   // Zod schemas for createLoop
   const NoteSchema = z.object({
@@ -113,7 +120,7 @@ const getServer = () => {
   });
 
   const CreateLoopParamsSchema = z.object({
-    instrument: z.string().trim().min(1).describe("Such as piano, synth bass or drums. Reuse an existing instrument's exact name to share its MIDI channel and sound; any other name takes the first free channel, which may have no instrument in Ableton."),
+    instrument: z.string().trim().min(1).describe("Such as piano, synth bass or drums. Use the instruments the user has said are set up in their DAW. Reuse an existing instrument's exact name to share its MIDI channel; any other name takes the first free channel, which set_channel can change."),
     length: z.number(),
     notes: z.array(NoteSchema)
   });
@@ -279,6 +286,20 @@ const getServer = () => {
   );
 
   server.registerTool(
+    "set_channel",
+    {
+      description: "Sets the MIDI channel an instrument name is sent on, to match what the user has set up in their DAW. This changes only the sequencer: the user sets up the DAW's side. All loops with that instrument name follow. Fails if another instrument has the channel.",
+      inputSchema: { instrument: z.string().trim().min(1), channel: z.number().int().min(1).max(16) },
+      outputSchema: { instrument: z.string(), channel: z.number() }
+    },
+    async ({ instrument, channel }) => {
+      if (listener.isPlaying()) throw new Error("Claude is recording. Wait for it to finish, or stop it first");
+      player.setChannel(instrument, channel);
+      return reply(`${instrument} is now sent on MIDI channel ${channel}`, { instrument, channel });
+    }
+  );
+
+  server.registerTool(
     "create_scene",
     {
       description: "Creates a new scene: a set of loops that play together, each repeating to fill the longest. Takes the loopIds from create_loop, and returns the sceneId that play, listen and create_arrangement need.",
@@ -398,7 +419,7 @@ const getServer = () => {
   server.registerTool(
     "get_full_state",
     {
-      description: "Retrieves an overview of the sequencer: every loop, scene and arrangement with its ID, the instrument names and their MIDI channels, tempo and other settings, and playback status. Call it first, to see what is already there. It leaves out the loops' notes; get_loop has those.",
+      description: "Retrieves an overview of the sequencer: every loop, scene and arrangement with its ID, the instrument names and the MIDI channels they are sent on, tempo and other settings, and playback status. Call it first, to see what is already there. It can't show which instruments the user has set up in their DAW; only the user can tell you that. It leaves out the loops' notes; get_loop has those.",
       inputSchema: z.object({}).shape,
       outputSchema: FullStateSchema.shape
     },
@@ -412,7 +433,7 @@ const getServer = () => {
   server.registerTool(
     "play",
     {
-      description: "Plays a loop, scene or arrangement for the user to hear. To check your own work, call listen instead, without play before it: it plays the music itself and reports back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
+      description: "Plays a loop, scene or arrangement for the user to hear. " + NEEDS_SETUP + " To check your own work, call listen instead, without play before it: it plays the music itself and reports back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
       inputSchema: PlayParamsSchema.shape,
       outputSchema: PlaybackStatusSchema.shape
     },
@@ -440,7 +461,7 @@ const getServer = () => {
   server.registerTool(
     "listen",
     {
-      description: "Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer. Reports how it sounds: loudness, clipping, stereo, frequency balance, and each bar's level and pitches, plus a spectrogram image. Then it plays a moment of each instrument alone, about 2 seconds each, and reports its level, so it can tell you which instruments are silent or buried. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than it plays for. The web page shows that it is recording.",
+      description: NEEDS_SETUP + " Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer. Reports how it sounds: loudness, clipping, stereo, frequency balance, and each bar's level and pitches, plus a spectrogram image. Then it plays a moment of each instrument alone, about 2 seconds each, and reports its level, so it can tell you which instruments are silent or buried. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than it plays for. The web page shows that it is recording.",
       inputSchema: {
         targetType: z.enum(['loop', 'scene', 'arrangement']).optional().describe("What to play, with targetId. Defaults to what is playing or ready to play."),
         targetId: z.string().optional(),

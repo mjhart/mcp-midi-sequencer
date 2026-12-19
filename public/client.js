@@ -210,18 +210,21 @@ function draw() {
     const parts = song.channels.filter((c) => view?.instruments.includes(c.instrument));
     // Keep the buttons themselves, so keyboard focus survives a toggle.
     const existing = new Map([...$('parts').children].map((b) => [b.dataset.instrument, b]));
-    const buttons = parts.map(({ instrument, muted }) => {
+    const buttons = parts.map(({ instrument, channel, muted }) => {
       const button = existing.get(instrument) ?? el('button', {
         type: 'button',
-        textContent: instrument,
         onclick: () => send('/api/mute', { instrument, muted: button.getAttribute('aria-pressed') === 'true' })
       });
       button.dataset.instrument = instrument;
+      button.replaceChildren(el('span', { className: 'name', textContent: instrument }), ' ', el('span', { className: 'channel', textContent: `ch ${channel}` }));
       button.setAttribute('aria-pressed', String(!muted));
       return button;
     });
     if (buttons.length !== existing.size || buttons.some((b, i) => $('parts').children[i] !== b)) $('parts').replaceChildren(...buttons);
-    document.querySelector('footer').hidden = parts.length === 0;
+    $('parts-label').hidden = parts.length === 0;
+    const others = song.channels.filter((c) => !parts.includes(c)).map((c) => `${c.instrument} ch ${c.channel}`);
+    $('other-channels').textContent = others.length ? `${parts.length ? 'Not in this song' : 'MIDI channels'}: ${others.join(', ')}` : '';
+    document.querySelector('footer').hidden = song.channels.length === 0;
   });
   drawKeyboard();
 

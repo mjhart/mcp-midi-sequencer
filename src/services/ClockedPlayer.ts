@@ -138,6 +138,20 @@ export class ClockedPlayer {
     this.onUpdate('song');
   }
 
+  /** Moves an instrument to the MIDI channel, from 1 to 16, that the user's DAW has it on. */
+  setChannel(instrument: string, channel: number): void {
+    const key = instrumentKey(instrument);
+    const holder = [...this.channels].find(([name, c]) => c === channel - 1 && name !== key)?.[0];
+    if (holder) {
+      throw new Error(`MIDI channel ${channel} already belongs to "${holder}". If that is the same instrument, use the name "${holder}" for its loops. Otherwise move "${holder}" to another channel first`);
+    }
+    const old = this.channels.get(key);
+    if (old === channel - 1) return;
+    if (old !== undefined) this.releaseNotes(old);
+    this.channels.set(key, channel - 1);
+    this.onUpdate('song');
+  }
+
   /** Frees an instrument's channel, unless what is playing or ready needs it. */
   releaseChannel(instrument: string): void {
     const key = instrumentKey(instrument);

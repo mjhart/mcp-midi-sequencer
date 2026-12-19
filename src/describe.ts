@@ -55,7 +55,7 @@ export function playbackText(playback: PlaybackStatus, state: Named): string {
   const what = targetType && targetId ? ` ${targetType} ${nameOf(targetType, targetId, state)} ${targetId}${loop ? ', looping' : ', once'}` : '';
   const label = status === 'ready' ? 'stopped, ready to play' : status.replace(/_/g, ' ');
   const list = channels.map((c) => `${c.channel} ${c.instrument}${c.muted ? ' (muted)' : ''}`);
-  return `Playback: ${label}${what}, ${bpm} BPM\nMIDI channels: ${list.join(', ') || 'none in use'}`;
+  return `Playback: ${label}${what}, ${bpm} BPM\nMIDI channels the sequencer sends on (only the user knows what their DAW has on each): ${list.join(', ') || 'none in use'}`;
 }
 
 export function stateText(state: Omit<FullState, 'loops'> & { loops: LoopSummary[]; playback: PlaybackStatus }): string {

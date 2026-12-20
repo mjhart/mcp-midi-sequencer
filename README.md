@@ -48,13 +48,13 @@ Chords and the key come from the `chords` and `key` saved with each scene.
 
 ## Letting Claude listen
 
-The `listen` tool plays part of the song once, records Ableton's output while it does, then stops the sequencer. It describes what it heard: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. After the music, each instrument plays its opening alone for about 2 seconds, so the report can say how loud each one is and whether any is silent. It needs macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
+The `listen` tool plays part of the song once, records Ableton's output while it does, then stops the sequencer. It describes what it heard: loudness, clipping, stereo, frequency balance, and how the sound compares with the notes sent, plus a spectrogram. It plays everything unless it is asked to solo some MIDI channels. The `listen_audio` tool does the same but returns the sound itself. The tool descriptions encourage models that can hear audio to choose it. Both need macOS 14.2 or later and Xcode's command line tools. Build its small recording app once:
 
 ```bash
 npm run build:native
 ```
 
-The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton, and deletes the recording once it has been analysed. The web page shows a red banner while it is recording.
+The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton. `listen` deletes its recording once it has been analysed. `listen_audio` also saves each one in `data/recordings`, for clients that don't pass audio on to the model, and keeps the last 20. The web page shows a red banner while it is recording.
 
 ## Saved songs
 
@@ -148,6 +148,8 @@ The server implements the following MCP operations:
   - Parameters:
     - `targetType`, `targetId`: what to play (optional; what is ready to play by default)
     - `bars`: number from 1 to 16 (optional; 8 by default)
+    - `solo`: array of MIDI channels to play on their own (optional; plays everything by default)
+- `listen_audio`: The same, with the same parameters, but returns the recording as a mono 24 kHz WAV, and the path of a saved copy, instead of a report
 
 ### State Management
 - `get_full_state`: Retrieve an overview of the sequencer: all loops (without their notes), scenes, arrangements, and global settings

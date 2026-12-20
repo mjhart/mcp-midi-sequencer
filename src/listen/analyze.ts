@@ -15,21 +15,12 @@ export interface SentNote {
   drum: boolean;
 }
 
-/** One instrument playing alone. Samples are interleaved. */
-export interface PartSound {
-  instrument: string;
-  channel: number | null;
-  before: Float32Array; // just before it started
-  during: Float32Array;
-}
-
 export interface Recording {
   samples: Float32Array; // interleaved
   channels: number;
   rate: number;
   bars: HeardBar[];
   notes: SentNote[]; // empty if the song could not be lined up with the recording
-  parts?: PartSound[];
 }
 
 export interface Analysis {
@@ -43,13 +34,11 @@ const BANDS: [name: string, low: number, high: number][] = [
 ];
 const NAMES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
 const ONSET_HOP = 256;
-const SILENT_DB = -65;
-const RISE_DB = 3; // how far a part must rise above what was still ringing to count as heard
 
 const signed = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(1)}`;
 const mean = (list: number[]) => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : 0);
 
-export function analyze({ samples, channels: count, rate, bars: sentBars, notes: sentNotes, parts = [] }: Recording): Analysis {
+export function analyze({ samples, channels: count, rate, bars: sentBars, notes: sentNotes }: Recording): Analysis {
   const length = Math.floor(samples.length / count);
   const channels = Array.from({ length: count }, (_, c) => Float32Array.from({ length }, (_, i) => samples[i * count + c]));
   const seconds = length / rate;
@@ -75,7 +64,7 @@ export function analyze({ samples, channels: count, rate, bars: sentBars, notes:
   const png = drawSpectrogram(frames, rate / size, hop / rate, bars);
   const lufs = loudness(channels, rate);
   if (lufs === null) {
-    lines.push('It was silent. Check that the tracks in Ableton are not muted. If it was audible, macOS may be blocking "MCP Sequencer capture" under Privacy & Security > Screen & System Audio Recording.');
+    lines.push('It was silent. Check that the tracks in Ableton are not muted, and receive these MIDI channels. If it was audible, macOS may be blocking "MCP Sequencer capture" under Privacy & Security > Screen & System Audio Recording.');
     return { text: lines.join('\n'), png };
   }
   const rms = toDb(sum / samples.length);
@@ -94,8 +83,6 @@ export function analyze({ samples, channels: count, rate, bars: sentBars, notes:
       lines.push(`Stereo correlation ${(lr / Math.sqrt(ll * rr)).toFixed(2)} (1 is mono, near 0 is wide, below 0 cancels in mono); left is ${signed(toDb(ll) - toDb(rr))} dB against right.`);
     }
   }
-
-  if (parts.length) lines.push('', ...alone(parts, rate, count));
 
   // Balance, per octave, so an even spread of energy like pink noise reads as 0 in every band
   const balance = (from: number, to: number) => {
@@ -129,27 +116,6 @@ export function analyze({ samples, channels: count, rate, bars: sentBars, notes:
   lines.push('', ...timingLines);
   lines.push('', `The image is a spectrogram: time runs left to right over ${seconds.toFixed(1)} seconds, frequency runs up from 30 Hz to 16 kHz on a log scale, and brighter is louder.${bars.length ? ' Vertical lines are bar lines.' : ''}`);
   return { text: lines.join('\n'), png };
-}
-
-/** Says how loud each instrument was on its own, and which made no sound. */
-function alone(parts: PartSound[], rate: number, count: number): string[] {
-  const block = Math.round(rate * 0.2) * count;
-  const loudest = (samples: Float32Array) => {
-    let most = 0;
-    for (let start = 0; start === 0 || start + block <= samples.length; start += block / 4) {
-      const piece = samples.subarray(start, start + block);
-      if (piece.length) most = Math.max(most, piece.reduce((sum, s) => sum + s * s, 0) / piece.length);
-    }
-    return toDb(most);
-  };
-  const lines = parts.map(({ instrument, channel, before, during }) => {
-    const name = `${instrument} (MIDI channel ${channel ?? '?'})`;
-    const level = loudest(during);
-    if (level < SILENT_DB) return `${name}: SILENT. Ableton made no sound for it. Its track may be muted or turned down, may not receive this channel, or its sound may not cover these notes.`;
-    if (level < loudest(before) + RISE_DB) return `${name}: not heard above the part before it still ringing. Listen to one of its loops alone to check.`;
-    return `${name}: ${level.toFixed(1)}`;
-  });
-  return ['EACH INSTRUMENT ALONE (its opening, played after the music; level of the loudest moment in dBFS)', ...lines];
 }
 
 /** Compares the pitches heard in a bar with the ones sent. */
@@ -205,7 +171,7 @@ function timing(channels: Float32Array[], rate: number, notes: SentNote[]): { de
   const delay = lags.find((l, i) => l.score >= best * 0.9 && isPeak(i))!.lag;
   const typical = [...flux].sort((a, b) => a - b)[Math.floor(flux.length * 0.6)];
   const heard = starts.filter((t) => at(t + delay, 4) > typical * 1.5).length;
-  const summary = `${heard} of ${starts.length} note start times sent can be heard as an attack; soft or slow-attack notes often can't. This counts all instruments together, so it can't show that one is missing.`;
+  const summary = `${heard} of ${starts.length} note start times sent can be heard as an attack; soft or slow-attack notes often can't. This counts all instruments together, so it can't show that one is missing. Solo a channel to check it.`;
   // With few attacks to go on, the delay is a guess, so don't move anything by it.
   if (heard < starts.length / 3) return { delay: 0, lines: [title, `${summary} That is too few to measure the delay.`] };
   return { delay, lines: [title, `${summary} Sound arrives about ${Math.round(delay * 1000)} ms after the sequencer plays it, and the bars above allow for that.`] };

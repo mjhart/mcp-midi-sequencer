@@ -16,6 +16,10 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SONG_FILE = path.resolve(process.env.SONG_FILE || path.join(__dirname, '../data/song.json'));
+const RECORDINGS = path.join(path.dirname(SONG_FILE), 'recordings');
+
 // Shared across requests: each request gets its own MCP server, but they all use the same state.
 const musicSequencer = new MusicSequencerService();
 const MIDI_PORT_NAME = process.env.MIDI_PORT_NAME || "MCP Sequencer";
@@ -102,7 +106,9 @@ const [MIN_BPM, MAX_BPM] = [20, 400];
 const INSTRUCTIONS = `This sequencer only sends MIDI. The sound comes from the user's DAW, such as Ableton Live, and the user is responsible for setting up an instrument there for each MIDI channel. You can't see or change that setup. The instrument names and channels in get_full_state only show where the sequencer sends notes, not what the DAW has there.
 
 - If the user has told you which instruments are set up and on which channels, go ahead and use those. Give loops those instruments, and use set_channel where a channel differs from what the user said. If the piece needs something else, you can ask the user to add an instrument or change the mapping; don't use it until they say it is ready.
-- If the user hasn't told you about any instruments, ask before calling play or listen. List the instruments you want with a MIDI channel for each, ask the user to set them up, and wait for their answer. You can write loops and scenes in the meantime.`;
+- If the user hasn't told you about any instruments, ask before calling play or listen. List the instruments you want with a MIDI channel for each, ask the user to set them up, and wait for their answer. You can write loops and scenes in the meantime.
+
+To check your work, listen to it. If you can hear audio, use listen_audio: it gives you the sound itself, and the path of a saved copy to open if your client doesn't pass the audio on, so you can judge the groove, the tone and how the parts sit together by ear. Use listen if you can't hear audio, or when you want measurements.`;
 const NEEDS_SETUP = "Only use this once the user has told you which instruments are set up in their DAW and on which MIDI channels. If they haven't, ask them to set up the ones you need, with a channel for each, and wait for their answer.";
 
 const getServer = () => {
@@ -434,7 +440,7 @@ const getServer = () => {
   server.registerTool(
     "play",
     {
-      description: "Plays a loop, scene or arrangement for the user to hear. " + NEEDS_SETUP + " To check your own work, call listen instead, without play before it: it plays the music itself and reports back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
+      description: "Plays a loop, scene or arrangement for the user to hear. " + NEEDS_SETUP + " To check your own work, call listen_audio if you can hear audio, or listen if you can't, without play before it: they play the music themselves and report back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
       inputSchema: PlayParamsSchema.shape,
       outputSchema: PlaybackStatusSchema.shape
     },
@@ -458,33 +464,55 @@ const getServer = () => {
     }
   );
 
-  // No output schema: clients that show structured results would hide the image.
+  // Two ways to listen, which differ only in what they report.
+  const ListenParams = {
+    targetType: z.enum(['loop', 'scene', 'arrangement']).optional().describe("What to play, with targetId. Defaults to what is playing or ready to play."),
+    targetId: z.string().optional(),
+    bars: z.number().int().min(1).max(16).optional().describe("How many bars to play and record. Defaults to 8, or the whole of something shorter. Never more than 45 seconds."),
+    solo: z.array(z.number().int().min(1).max(16)).min(1).optional().describe("MIDI channels to play on their own, such as [2] or [2, 3]. Leave it out to play everything. get_full_state lists the channels.")
+  };
+  const listenRequest = (
+    { targetType, targetId, bars = 8, solo = [] }: { targetType?: TargetType; targetId?: string; bars?: number; solo?: number[] },
+    clientGone: AbortSignal
+  ) => {
+    if (!midiPort.isOpen) throw new Error("The MIDI port is not open; see the server log");
+    if (Boolean(targetType) !== Boolean(targetId)) throw new Error("Give both targetType and targetId, or neither");
+    const ready = player.getStatus();
+    const [type, id] = [targetType ?? ready.targetType, targetId ?? ready.targetId];
+    if (!type || !id) throw new Error("Nothing is ready to play, so give a targetType and targetId");
+    return { song: buildRequest(type, id, false), bars, solo, clientGone };
+  };
+  const LISTENING = " Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer.";
+  const ABOUT_LISTENING = " Plays every instrument unless you solo some MIDI channels, which is how to check whether one is silent, or what it sounds like without the rest. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than it plays for. The web page shows that it is recording.";
+
+  // No output schemas: clients that show structured results would hide the image and the audio.
   server.registerTool(
     "listen",
     {
-      description: NEEDS_SETUP + " Plays a loop, scene or arrangement once from its start, records Ableton Live while it does, then stops the sequencer. Reports how it sounds: loudness, clipping, stereo, frequency balance, and each bar's level and pitches, plus a spectrogram image. Then it plays a moment of each instrument alone, about 2 seconds each, and reports its level, so it can tell you which instruments are silent or buried. Use it to check your work after changing the music. It needs nothing from the user, but it makes sound and stops anything already playing, and takes a few seconds longer than it plays for. The web page shows that it is recording.",
-      inputSchema: {
-        targetType: z.enum(['loop', 'scene', 'arrangement']).optional().describe("What to play, with targetId. Defaults to what is playing or ready to play."),
-        targetId: z.string().optional(),
-        bars: z.number().int().min(1).max(16).optional().describe("How many bars to play and record. Defaults to 8, or the whole of something shorter. Cut short if that and the instruments alone would pass 45 seconds.")
-      }
+      description: "If you can hear audio, prefer listen_audio, and use this for measurements. " + NEEDS_SETUP + LISTENING + " Reports how it sounds: loudness, clipping, stereo, frequency balance, and each bar's level and pitches, plus a spectrogram image. Works for any model." + ABOUT_LISTENING,
+      inputSchema: ListenParams
     },
-    async ({ targetType, targetId, bars = 8 }, { signal }) => {
-      if (!midiPort.isOpen) throw new Error("The MIDI port is not open; see the server log");
-      if (Boolean(targetType) !== Boolean(targetId)) throw new Error("Give both targetType and targetId, or neither");
-      const ready = player.getStatus();
-      const [type, id] = [targetType ?? ready.targetType, targetId ?? ready.targetId];
-      if (!type || !id) throw new Error("Nothing is ready to play, so give a targetType and targetId");
-      const { text, png } = await listener.listen(buildRequest(type, id, false), bars, signal);
+    async (params, { signal }) => {
+      const { text, png } = await listener.listen(listenRequest(params, signal));
       return { content: [{ type: "text", text }, { type: "image", data: png.toString('base64'), mimeType: "image/png" }] };
+    }
+  );
+
+  server.registerTool(
+    "listen_audio",
+    {
+      description: "The best way to check your work if you can hear audio: you get the sound itself, in the reply and as a file you can open, so you can judge what measurements miss, such as groove, tone, balance, wrong notes and whether it sounds good. Choose it over listen whenever your model accepts audio, and listen again after each change. If you can't hear audio, use listen, which describes the sound. " + NEEDS_SETUP + LISTENING + " Returns a mono WAV, with the time each bar starts and the full path of a saved copy. If your client drops the audio from the reply, open the saved copy instead; the last 20 are kept. It can't show stereo width or the very highest frequencies, and has no exact levels, so follow up with listen for those." + ABOUT_LISTENING,
+      inputSchema: ListenParams
+    },
+    async (params, { signal }) => {
+      const { text, audio } = await listener.getAudio(listenRequest(params, signal), RECORDINGS);
+      return { content: [{ type: "text", text }, { type: "audio", data: audio.toString('base64'), mimeType: "audio/wav" }] };
     }
   );
   return server;
 }
 
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json());
@@ -592,7 +620,7 @@ command('/api/mute', z.object({ instrument: z.string(), muted: z.boolean() }), (
 );
 
 // Saved after each change and loaded again at startup, with what was ready to play.
-const songFile = new SongFile(process.env.SONG_FILE || path.join(__dirname, '../data/song.json'), (): SavedSong => {
+const songFile = new SongFile(SONG_FILE, (): SavedSong => {
   const { muted } = player.getFeel();
   const { targetType, targetId, loop } = player.getStatus();
   const ready = targetType && targetId && !listener.isPlaying() ? { targetType, targetId, loop: Boolean(loop) } : null;

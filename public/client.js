@@ -228,7 +228,8 @@ function drawLibrary() {
 function takeMessage(tick) {
   const { take } = song;
   if (!take) return '';
-  const { title, length, ticksPerBar } = take.song;
+  const { length, ticksPerBar } = take.song;
+  const title = take.song.title + (take.solo.length ? `, ${new Intl.ListFormat('en').format(take.solo)} only` : '');
   const bars = Math.ceil(length / ticksPerBar);
   if (take.stage === 'analysing') return `Recorded ${title}. Claude is listening back.`;
   if (!song.position.running) return `About to record ${title}`;

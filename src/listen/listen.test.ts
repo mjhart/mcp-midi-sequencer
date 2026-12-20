@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { analyze } from './analyze.js';
+import { compactWav, saveRecording } from './audio.js';
 import { fft, loudness, spectra } from './dsp.js';
-import { PositionPoint, Playing, addSolos, firstBars, lineUp } from './listen.js';
+import { PositionPoint, Playing, firstBars, lineUp, soloChannels } from './listen.js';
 import { buildSongView } from '../services/songView.js';
 import { buildTimeline } from '../services/timeline.js';
 import { MusicSequencerService } from '../services/MusicSequencerService.js';
@@ -120,28 +124,46 @@ test('hears the notes that were sent, and how late they arrive', () => {
   assert.equal(png.subarray(1, 4).toString(), 'PNG');
 });
 
-test('plays each unmuted instrument alone after the music', () => {
+test('solos only the chosen MIDI channels', () => {
   const service = new MusicSequencerService();
-  const note = (pitch: number, startTime: number, duration: number) => ({ pitch, velocity: 100, startTime, duration });
-  const loop = (instrument: string, notes: ReturnType<typeof note>[]) => service.createLoop({ instrument, length: 384, notes }).loopId;
-  const loopIds = [loop('Piano', [note(60, 0, 384)]), loop('bass', [note(36, 100, 48), note(38, 336, 48)]), loop('pad', [note(48, 0, 384)])];
-  const { sceneId } = service.createScene({ name: 'A', loopIds });
-  const main = buildTimeline(service.getFullState(), 'scene', sceneId);
-  const { timeline, solos } = addSolos(main, ['pad'], 192); // 120 bpm
-  assert.deepEqual(solos, [{ instrument: 'piano', start: 648 }, { instrument: 'bass', start: 1032 }]);
-  assert.equal(timeline.length, 1416);
-  assert.deepEqual(timeline.notes.slice(main.notes.length).map((n) => [n.pitch, n.start, n.end]), [[60, 648, 888], [36, 1036, 1084]]);
-  assert.equal(main.notes.length, 4);
+  const note = (pitch: number, startTime: number) => ({ pitch, velocity: 100, startTime, duration: 48 });
+  const loop = (instrument: string, pitch: number) => service.createLoop({ instrument, length: 384, notes: [note(pitch, 0), note(pitch, 96)] }).loopId;
+  const { sceneId } = service.createScene({ name: 'A', loopIds: [loop('Piano', 60), loop('bass', 36), loop('pad', 48)] });
+  const song = { timeline: buildTimeline(service.getFullState(), 'scene', sceneId) };
+  const channelOf = (name: string) => ({ piano: 1, bass: 2, pad: 5 })[name] ?? null;
+  const pitches = (solo: number[]) => soloChannels(song, solo, ['pad'], channelOf).timeline.notes.map((n) => n.pitch);
+  assert.deepEqual(pitches([2]), [36, 36]);
+  assert.deepEqual(pitches([2, 1]).sort(), [36, 36, 60, 60]);
+  assert.equal(soloChannels(song, [1], [], channelOf).timeline.length, 384);
+  assert.equal(song.timeline.notes.length, 6);
+  assert.throws(() => pitches([1, 3]), /channel 3\. It uses: 1 piano, 2 bass, 5 pad/);
+  assert.throws(() => pitches([5]), /turned these off .*5 pad/);
 });
 
-test('says which instruments were silent on their own', () => {
-  const parts = [
-    { instrument: 'piano', channel: 1, before: stereo(new Float32Array(RATE / 4)), during: stereo(sine(440, 2, 0.1)) },
-    { instrument: 'bass', channel: 2, before: stereo(sine(440, 0.25, 0.01)), during: stereo(sine(440, 2, 0.01)) },
-    { instrument: 'pad', channel: 3, before: stereo(new Float32Array(RATE / 4)), during: stereo(new Float32Array(2 * RATE)) }
-  ];
-  const { text } = analyze({ samples: stereo(sine(440, 1, 0.1)), channels: 2, rate: RATE, bars: [], notes: [], parts });
-  assert.equal(line(text, 'piano'), 'piano (MIDI channel 1): -23.0');
-  assert.match(line(text, 'bass'), /not heard above/);
-  assert.match(line(text, 'pad'), /SILENT/);
+test('makes a small mono WAV that sounds the same', { skip: process.platform !== 'darwin' }, async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'mcp-sequencer-test-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const file = await compactWav(stereo(sine(440, 2, 0.5)), 2, RATE, folder);
+  assert.deepEqual([file.toString('latin1', 0, 4), file.readUInt16LE(20), file.readUInt16LE(22), file.readUInt32LE(24)], ['RIFF', 1, 1, 24000]);
+  const samples = Float64Array.from({ length: (file.length - 44) / 2 }, (_, i) => file.readInt16LE(44 + i * 2) / 32768);
+  assert.ok(Math.abs(samples.length - 48000) < 100, `${samples.length} samples`);
+  assert.ok(Math.abs(Math.max(...samples) - 0.5) < 0.02);
+  const crossings = samples.filter((s, i) => i > 0 && samples[i - 1] < 0 && s >= 0).length;
+  assert.ok(Math.abs(crossings - 880) <= 2, `${crossings} cycles`);
+});
+
+test('saves recordings under safe names, and deletes only its own old ones', async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'mcp-sequencer-test-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const recordings = path.join(folder, 'recordings');
+  const first = await saveRecording(Buffer.from('one'), '../../C section: "bass"/only', recordings);
+  assert.equal(path.dirname(first), recordings);
+  assert.match(path.basename(first), /^[\d-]{10}_[\d.]{12}_C-section-bass-only\.wav$/);
+  assert.equal(readFileSync(first, 'utf8'), 'one');
+  writeFileSync(path.join(recordings, 'mine.wav'), '');
+  for (let i = 10; i < 35; i++) writeFileSync(path.join(recordings, `2020-01-01_00.00.00.0${i}_old.wav`), '');
+  const latest = await saveRecording(Buffer.from('two'), '', recordings);
+  const left = readdirSync(recordings);
+  assert.equal(left.length, 21);
+  for (const kept of ['mine.wav', path.basename(first), path.basename(latest)]) assert.ok(left.includes(kept), kept);
 });

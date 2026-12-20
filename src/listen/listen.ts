@@ -9,18 +9,15 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { ClockedPlayer, PlayRequest } from '../services/ClockedPlayer.js';
 import { SongView } from '../services/songView.js';
 import { TICKS_PER_BEAT, Timeline, applySwing } from '../services/timeline.js';
-import type { Analysis, HeardBar, PartSound, Recording, SentNote } from './analyze.js';
+import type { Analysis, HeardBar, Recording, SentNote } from './analyze.js';
+import { compactWav, saveRecording } from './audio.js';
 
 const APP = fileURLToPath(new URL('../../native/build/MCP Sequencer capture.app', import.meta.url));
 const ABLETON = 'com.ableton.live';
 const MAX_SECONDS = 45; // MCP clients commonly give up on a tool after a minute
 const LEAD_SECONDS = 2; // for the capture app to open before the music starts
 const TAIL_SECONDS = 1; // for the last notes to ring out
-// After the music, each instrument plays its opening alone, so that a silent one can't hide behind the others.
-const SOLO_GAP_SECONDS = 1.3; // longer than the tail, so no solo is heard as part of the music
-const SOLO_PLAY_SECONDS = 1.2;
-const SOLO_SECONDS = 2; // with time to ring out
-const SOLO_BEFORE_SECONDS = 0.25; // what was still ringing just before
+const SILENCE = 0.0003; // about -70 dB
 const CANCELLED = 'Listening was cancelled';
 const DRUMS = /drum|perc|kit|kick|snare|hat|clap|cymbal/i;
 
@@ -39,10 +36,18 @@ export interface Playing {
   swing: number;
 }
 
+export interface ListenRequest {
+  song: PlayRequest & { view: SongView };
+  bars: number;
+  solo: number[]; // MIDI channels, or none to play everything
+  clientGone: AbortSignal;
+}
+
 /** What the web page shows while Claude is listening. */
 export interface Take {
   stage: 'recording' | 'analysing';
   song: SongView;
+  solo: string[]; // the instruments playing, if not all of them
 }
 
 /** The first part of a song, played once. */
@@ -70,34 +75,26 @@ export function firstBars<T extends { timeline: Timeline; view: SongView }>(song
 
 const sameName = (name: string) => name.trim().toLowerCase();
 
-/** The unmuted instruments in a timeline, in order of appearance. */
-const instrumentsIn = (timeline: Timeline, muted: string[]) =>
-  [...new Set(timeline.notes.map((n) => sameName(n.instrument)))].filter((name) => !muted.includes(name));
-
-export interface Solo {
-  instrument: string;
-  start: number; // ticks
+/** The instruments in a timeline, in channel order. */
+function instrumentsIn(timeline: Timeline, channelOf: (instrument: string) => number | null) {
+  const names = [...new Set(timeline.notes.map((n) => sameName(n.instrument)))];
+  return names.map((name) => ({ name, channel: channelOf(name) })).sort((a, b) => (a.channel ?? 17) - (b.channel ?? 17));
 }
 
-/** Adds the opening of each unmuted instrument, alone, after the end of a timeline. */
-export function addSolos(timeline: Timeline, muted: string[], ticksPerSecond: number): { timeline: Timeline; solos: Solo[] } {
-  // Positions are reported every quarter of a beat, so solos start on one of those.
-  const step = TICKS_PER_BEAT / 4;
-  const ticks = (seconds: number) => Math.ceil((seconds * ticksPerSecond) / step) * step;
-  const notes = [...timeline.notes];
-  let at = Math.ceil(timeline.length / step) * step + ticks(SOLO_GAP_SECONDS);
-  const solos = instrumentsIn(timeline, muted).map((instrument) => {
-    const own = timeline.notes.filter((n) => sameName(n.instrument) === instrument);
-    const from = Math.floor(own[0].start / step) * step;
-    const until = from + ticks(SOLO_PLAY_SECONDS);
-    const start = at;
-    for (const n of own) {
-      if (n.start < until) notes.push({ ...n, start: n.start - from + start, end: Math.min(n.end, until) - from + start });
-    }
-    at += ticks(SOLO_SECONDS);
-    return { instrument, start };
-  });
-  return { timeline: { length: solos.length ? at : timeline.length, notes }, solos };
+const channelList = (list: { name: string; channel: number | null }[]) => list.map((i) => `${i.channel ?? '?'} ${i.name}`).join(', ') || 'none';
+
+/** Keeps only the notes on the chosen MIDI channels. */
+export function soloChannels<T extends { timeline: Timeline }>(
+  song: T, solo: number[], muted: string[], channelOf: (instrument: string) => number | null
+): T {
+  const all = instrumentsIn(song.timeline, channelOf);
+  const missing = solo.filter((channel) => !all.some((i) => i.channel === channel));
+  if (missing.length) throw new Error(`Nothing here plays on MIDI channel ${missing.join(' or ')}. It uses: ${channelList(all)}`);
+  const chosen = all.filter((i) => i.channel !== null && solo.includes(i.channel));
+  const silenced = chosen.filter((i) => muted.includes(i.name));
+  if (silenced.length) throw new Error(`The user has turned these off on the web page, so they can't be soloed: ${channelList(silenced)}`);
+  const names = new Set(chosen.map((i) => i.name));
+  return { ...song, timeline: { ...song.timeline, notes: song.timeline.notes.filter((n) => names.has(sameName(n.instrument))) } };
 }
 
 /** Plays part of a song once, records Ableton while it does, and describes what it sounds like. */
@@ -124,7 +121,42 @@ export class Listener {
     this.controller?.abort();
   }
 
-  async listen(song: PlayRequest & { view: SongView }, bars: number, clientGone: AbortSignal): Promise<Analysis> {
+  /** Describes the sound in words and a picture. */
+  async listen(request: ListenRequest): Promise<Analysis> {
+    const { played, result } = await this.hear(request, analyzeInWorker);
+    return { ...result, text: `${played}\n${result.text}` };
+  }
+
+  /** Gives the sound itself, as a WAV file that is also saved in a folder, and where its bars fall. */
+  async getAudio(request: ListenRequest, saveTo: string): Promise<{ text: string; audio: Buffer }> {
+    const { played, result } = await this.hear(request, async ({ samples, channels, rate, bars }, folder) => {
+      const seconds = samples.length / channels / rate;
+      const silent = samples.every((s) => Math.abs(s) < SILENCE);
+      const starts = bars.map((b) => `${b.start.toFixed(1)} ${b.label}`).join(', ');
+      const text = [
+        `${seconds.toFixed(1)} seconds of Ableton's output, as mono audio.`,
+        ...(silent ? ['It is silent. Check that the tracks in Ableton are not muted, and receive these MIDI channels.'] : []),
+        ...(starts ? [`Bars, by their start in seconds: ${starts}.`] : []),
+      ].join('\n');
+      const audio = await compactWav(samples, channels, rate, folder);
+      const solo = this.take?.solo ?? [];
+      const name = [request.song.view.title, ...(solo.length ? [`${solo.join(', ')} only`] : [])].join(', ');
+      const saved = await saveRecording(audio, name, saveTo).then(
+        (file) => `The same audio is saved at: ${file}\nIf you can't hear the audio in this reply, open that file if you can hear audio files. Otherwise use listen, which describes the sound.`,
+        (error) => `The audio could not be saved to a file (${error instanceof Error ? error.message : error}), so it is only in this reply.`
+      );
+      return { text: `${text}\n${saved}`, audio };
+    });
+    return { ...result, text: `${played}\n${result.text}` };
+  }
+
+  /** Plays and records everything, or only the MIDI channels in "solo" if there are any, then hands over the recording. */
+  private async hear<T>(
+    { song: whole, bars, solo, clientGone }: ListenRequest, use: (recording: Recording, folder: string) => Promise<T>
+  ): Promise<{ played: string; result: T }> {
+    const channelOf = (instrument: string) => this.player.getChannel(instrument);
+    const { muted } = this.player.getFeel();
+    const song = solo.length ? soloChannels(whole, solo, muted, channelOf) : whole;
     if (process.platform !== 'darwin') throw new Error('Listening only works on macOS');
     if (!existsSync(APP)) throw new Error('The capture app is not built yet. Run "npm run build:native" in the project folder');
     if (this.take) throw new Error('Already listening. Wait for that to finish');
@@ -132,37 +164,26 @@ export class Listener {
     const signal = AbortSignal.any([this.controller.signal, clientGone]);
     const { bpm } = this.player.getStatus();
     const ticksPerSecond = (bpm * TICKS_PER_BEAT) / 60;
-    const { muted } = this.player.getFeel();
-    const wanted = firstBars(song, bars * song.ticksPerBar);
-    const soloSeconds = SOLO_GAP_SECONDS + SOLO_SECONDS * instrumentsIn(wanted.timeline, muted).length;
-    const mostBars = Math.max(1, Math.floor(((MAX_SECONDS - soloSeconds) * ticksPerSecond) / song.ticksPerBar));
+    const mostBars = Math.max(1, Math.floor((MAX_SECONDS * ticksPerSecond) / song.ticksPerBar));
     const part = firstBars(song, Math.min(Math.min(bars, mostBars) * song.ticksPerBar, song.timeline.length));
-    this.setTake({ stage: 'recording', song: part.view });
+    const playedBy = instrumentsIn(part.timeline, channelOf).filter((i) => !muted.includes(i.name));
+    if (!playedBy.length) throw new Error(`Nothing plays in the first ${bars} bars${solo.length ? ' on those channels' : ''}`);
+    const soloNames = solo.length ? playedBy.map((i) => i.name) : [];
+    this.setTake({ stage: 'recording', song: part.view, solo: soloNames });
     const folder = await mkdtemp(path.join(tmpdir(), 'mcp-sequencer-'));
     try {
-      const { timeline, solos } = addSolos(part.timeline, muted, ticksPerSecond);
-      const recorded = await this.record({ ...part, timeline }, timeline.length / ticksPerSecond, folder, signal);
+      const recorded = await this.record(part, part.timeline.length / ticksPerSecond, folder, signal);
       const playing = { timeline: part.timeline, view: part.view, ...this.player.getFeel() };
-      this.setTake({ stage: 'analysing', song: part.view });
+      this.setTake({ stage: 'analysing', song: part.view, solo: soloNames });
       const bytes = await readFile(path.join(folder, 'audio'));
       const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       const { sampleRate: rate, channels } = recorded;
       const { bars: heardBars, notes, from, until } = lineUp(playing, this.getPoints(), recorded.startedAt, recorded.frames / rate);
       if (until - from < 1) throw new Error('The recording missed the music. Try again');
       const heard = samples.slice(Math.round(from * rate) * channels, Math.round(until * rate) * channels);
-      const parts: PartSound[] = solos.flatMap(({ instrument, start }) => {
-        const point = this.getPoints().find((p) => p.running && p.song === part.view && p.tick !== null && p.tick >= start);
-        if (!point) return [];
-        const second = (point.at - recorded.startedAt) / 1000;
-        const cut = (a: number, b: number) => samples.slice(Math.max(0, Math.round(a * rate)) * channels, Math.round(b * rate) * channels);
-        return [{
-          instrument,
-          channel: this.player.getChannel(instrument),
-          before: cut(second - SOLO_BEFORE_SECONDS, second),
-          during: cut(second, second + SOLO_SECONDS)
-        }];
-      });
-      return await analyzeInWorker({ samples: heard, channels, rate, bars: heardBars, notes, parts });
+      const result = await use({ samples: heard, channels, rate, bars: heardBars, notes }, folder);
+      const played = `${solo.length ? 'Soloed' : 'Played everything'}, by MIDI channel: ${channelList(playedBy)}.`;
+      return { played, result };
     } finally {
       this.setTake(null);
       await rm(folder, { recursive: true, force: true });
@@ -190,6 +211,7 @@ export class Listener {
     this.onChange();
   }
 }
+
 async function capture(seconds: number, folder: string, signal: AbortSignal) {
   const [out, log, errors] = ['audio', 'log', 'errors'].map((name) => path.join(folder, name));
   // Opened as an app, rather than run directly, so macOS gives it its own audio permission.

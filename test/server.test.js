@@ -95,9 +95,20 @@ test('agents are told that the user sets up the instruments, and can match their
   const { call, client } = await startServer(t);
   assert.match(client.getInstructions(), /user is responsible for setting up an instrument/);
   const { tools } = await client.listTools();
-  for (const name of ['play', 'listen']) assert.match(tools.find((tool) => tool.name === name).description, /wait for their answer/);
+  for (const name of ['play', 'listen', 'listen_audio']) assert.match(tools.find((tool) => tool.name === name).description, /wait for their answer/);
+  assert.match(client.getInstructions(), /If you can hear audio, use listen_audio/);
+  assert.match(tools.find((tool) => tool.name === 'listen').description, /^If you can hear audio, prefer listen_audio/);
   await call('create_loop', { instrument: 'drums', length: 384, notes: [note] });
   assert.match(await call('set_channel', { instrument: 'drums', channel: 10 }), /MIDI channel 10/);
   assert.match(await call('get_full_state'), /: 10 drums\n/);
   await assert.rejects(call('set_channel', { instrument: 'pad', channel: 10 }), /already belongs to "drums"/);
+});
+
+test('listen explains a solo it cannot play', async (t) => {
+  const { call } = await startServer(t);
+  const piano = idIn(await call('create_loop', { instrument: 'piano', length: 384, notes: [note] }));
+  for (const tool of ['listen', 'listen_audio']) {
+    await assert.rejects(call(tool, { targetType: 'loop', targetId: piano, solo: [3] }), /channel 3\. It uses: 1 piano/);
+  }
+  await assert.rejects(call('listen', { targetType: 'loop', targetId: piano, solo: [] }));
 });

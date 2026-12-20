@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ClockedPlayer } from './ClockedPlayer.js';
+import { DawClock } from './DawClock.js';
 import { applySwing, buildTimeline, parsePitch, removeSwing, TargetType } from './timeline.js';
 import { buildSongView } from './songView.js';
 import { MusicSequencerService } from './MusicSequencerService.js';
@@ -20,6 +21,7 @@ function makeRig(t: { after: (fn: () => void) => void }, swing = 0) {
   let time = 0;
   const log: string[] = [];
   const service = new MusicSequencerService();
+  const daw = new DawClock(() => time);
   const player = new ClockedPlayer(
     ([status, pitch]) => {
       if (status === 0xf8) return;
@@ -31,7 +33,8 @@ function makeRig(t: { after: (fn: () => void) => void }, swing = 0) {
       log.push(`${Math.round(time / (CLOCK_MS / 4))} ${kind} ${pitch} ch${(status & 0x0f) + 1}`);
     },
     () => 60_000 / (CLOCK_MS * 24),
-    () => swing
+    () => swing,
+    daw
   );
   const advance = (ms: number) => {
     for (let i = 0; i < ms; i++) {
@@ -42,6 +45,16 @@ function makeRig(t: { after: (fn: () => void) => void }, swing = 0) {
   return {
     service,
     player,
+    daw,
+    /** Clocks from the DAW, with the sequencer's own clock running at the same time as it really does. */
+    dawClocks: (count: number) => {
+      for (let i = 0; i < count; i++) {
+        daw.receive([0xf8]);
+        player.tick();
+        advance(CLOCK_MS);
+      }
+    },
+    wait: advance,
     log,
     loop: (notes: Note[], length = 384, instrument = 'piano') =>
       service.createLoop({
@@ -266,4 +279,95 @@ test('moving an instrument to another channel ends its notes and takes the rest 
   rig.player.reserveChannel('bass');
   assert.throws(() => rig.player.setChannel('bass', 10), /already belongs to "drums"/);
   assert.equal(rig.player.getChannel('bass'), 1);
+});
+
+test('follows the DAW: its start, position and stop, sending only notes', (t) => {
+  const rig = makeRig(t);
+  rig.player.setClock('daw');
+  rig.play('loop', rig.loop([[60, 0, 48], [64, 96, 48], [67, 288, 48]]), true);
+  assert.equal(rig.player.start().status, 'waiting_for_daw');
+  rig.clocks(30);
+  assert.deepEqual(rig.log, []);
+  rig.daw.receive([0xfa]);
+  rig.dawClocks(30);
+  assert.deepEqual([rig.player.getStatus().status, rig.player.getStatus().bpm], ['playing', 125]);
+  rig.daw.receive([0xfc]);
+  assert.equal(rig.player.getStatus().status, 'waiting_for_daw');
+  assert.deepEqual(rig.log, ['120 on 60 ch1', '168 off 60 ch1', '216 on 64 ch1', '240 off 64 ch1']);
+  rig.log.length = 0;
+  rig.daw.receive([0xf2, 28, 0]); // 28 sixteenths is beat 7, which is beat 3 of the loop's second time round
+  rig.daw.receive([0xfb]);
+  assert.equal(rig.player.getJamPosition().tick, 288);
+  rig.dawClocks(1);
+  assert.deepEqual(rig.log, ['240 on 67 ch1']);
+});
+
+test('stops by itself when following, and joins a DAW that is playing at its next bar', (t) => {
+  const rig = makeRig(t);
+  rig.player.setClock('daw');
+  rig.play('loop', rig.loop([[60, 0, 48]]), true);
+  rig.daw.receive([0xfa]);
+  rig.dawClocks(10);
+  assert.equal(rig.player.stop().status, 'ready');
+  assert.deepEqual(rig.log, ['0 on 60 ch1', '40 off 60 ch1']);
+  assert.equal(rig.player.getJamPosition().tick, 0);
+  rig.dawClocks(10);
+  assert.equal(rig.player.start().status, 'waiting_for_next_bar');
+  rig.dawClocks(90);
+  assert.deepEqual(rig.log.slice(2), ['384 on 60 ch1', '432 off 60 ch1']);
+});
+
+test('a DAW that vanishes stops the notes, but one that just started does not', (t) => {
+  const rig = makeRig(t);
+  rig.player.setClock('daw');
+  rig.play('loop', rig.loop([[60, 0, 384]]), true);
+  rig.wait(5000);
+  rig.daw.receive([0xfa]);
+  rig.daw.check();
+  rig.dawClocks(5);
+  rig.daw.check();
+  assert.equal(rig.player.getStatus().status, 'playing');
+  rig.wait(1100);
+  rig.daw.check();
+  assert.equal(rig.player.getStatus().status, 'waiting_for_daw');
+  assert.match(rig.log.at(-1)!, /off 60/);
+});
+
+test('a recording plays on its own clock if the DAW is stopped, and with the DAW if not', (t) => {
+  const rig = makeRig(t);
+  rig.player.setClock('daw');
+  const id = rig.loop([[60, 0, 48]]);
+  rig.play('loop', id, false);
+  rig.player.startRecording();
+  rig.clocks(20);
+  rig.daw.receive([0xfa]); // pressing play meanwhile doesn't disturb it
+  rig.dawClocks(80);
+  assert.deepEqual(rig.log, ['0 on 60 ch1', '48 off 60 ch1']);
+  assert.equal(rig.player.getStatus().status, 'ready');
+  rig.player.startRecording();
+  assert.equal(rig.player.getStatus().status, 'waiting_for_next_bar');
+  rig.dawClocks(20);
+  assert.deepEqual(rig.log.slice(2), ['464 on 60 ch1']);
+});
+
+test('ignores the DAW while leading, and tells it to stop before following it', (t) => {
+  const rig = makeRig(t);
+  rig.play('loop', rig.loop([[60, 0, 48]]), true);
+  rig.daw.receive([0xfa]);
+  rig.dawClocks(5);
+  assert.deepEqual(rig.log, []);
+  rig.player.start();
+  rig.daw.receive([0xfc]);
+  rig.clocks(2);
+  rig.player.setClock('daw');
+  rig.clocks(5);
+  assert.deepEqual(rig.log, ['20 start', '20 on 60 ch1', '28 off 60 ch1', '28 stop']);
+});
+
+test('reads a steady tempo through jitter', () => {
+  let time = 0;
+  const daw = new DawClock(() => time + (Math.round(time * 7) % 3) - 1);
+  for (let i = 0; i < 100; i++, time += 2500 / 92) daw.receive([0xf8]);
+  assert.equal(daw.steadyBpm(), 92);
+  assert.ok(Math.abs(daw.bpm()! - 92) < 0.5);
 });

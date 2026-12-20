@@ -40,6 +40,16 @@ On macOS and Linux, the server opens a virtual MIDI port called "MCP Sequencer".
 
 Step 3 is only needed if Live has clips, a metronome or synced effects that should keep time with the sequencer. Notes play either way. C4 is MIDI note 60, which Live shows as C3.
 
+### Following Live's clock instead
+
+The sequencer leads by default. To have Live set the tempo and start and stop the music, choose **Follow DAW** on the web page, or ask Claude to use the `set_clock_source` tool. Then, in Live:
+
+1. Turn off **EXT**.
+2. In Settings > Link, Tempo & MIDI, turn on **Sync** for the "MCP Sequencer" **output**. In its options, use the **Song** MIDI Clock Type so playback follows jumps in the arrangement.
+3. Press play in Live. If Live was already playing, press Play on the web page to join at the next bar.
+
+Both Sync settings can stay on, so switching back only takes **Send to DAW** on the page and EXT in Live. `listen` still needs no button presses: if Live is stopped, it plays at Live's last tempo. The choice is saved with the song.
+
 ## Jamming along
 
 Open http://localhost:8081 while the server runs. Play, stop and set the tempo there, or press the space bar to play and stop. The page shows the current and next chord, the bar and beat, and the chord's notes on a keyboard. Dots mark the other notes in the key. The menu shows what is in each scene: its length, key, chords, and each instrument's MIDI channel and notes. Pick what plays there, and turn off any part you want to play yourself.
@@ -131,7 +141,10 @@ The server implements the following MCP operations:
   - Parameters:
     - `numerator`: positive number
     - `denominator`: positive number
-- `set_tempo`: Set the tempo in BPM, which Ableton can follow
+- `set_clock_source`: Choose who keeps time
+  - Parameters:
+    - `source`: 'sequencer' (it sends MIDI clock) | 'daw' (it follows the DAW's)
+- `set_tempo`: Set the tempo in BPM, which Ableton can follow. Not available while following the DAW
   - Parameters:
     - `bpm`: number from 20 to 400
 

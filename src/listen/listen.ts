@@ -172,7 +172,10 @@ export class Listener {
     this.setTake({ stage: 'recording', song: part.view, solo: soloNames });
     const folder = await mkdtemp(path.join(tmpdir(), 'mcp-sequencer-'));
     try {
-      const recorded = await this.record(part, part.timeline.length / ticksPerSecond, folder, signal);
+      // Alongside a DAW that is playing, it starts at the next bar, so allow for the wait.
+      const { clock, dawRunning } = this.player.getStatus();
+      const wait = clock === 'daw' && dawRunning ? song.ticksPerBar : 0;
+      const recorded = await this.record(part, (wait + part.timeline.length) / ticksPerSecond, folder, signal);
       const playing = { timeline: part.timeline, view: part.view, ...this.player.getFeel() };
       this.setTake({ stage: 'analysing', song: part.view, solo: soloNames });
       const bytes = await readFile(path.join(folder, 'audio'));
@@ -198,7 +201,7 @@ export class Listener {
       // If the recording can't start, don't play.
       await Promise.race([pause(LEAD_SECONDS * 1000), recording]);
       this.player.cue(part);
-      this.player.start(); // it stops itself at the end
+      this.player.startRecording(); // it stops itself at the end
       return await recording;
     } finally {
       this.player.clear();

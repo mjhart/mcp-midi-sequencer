@@ -77,7 +77,17 @@ header {
 #picker:disabled, #play:disabled, #tempo:disabled { opacity: 0.45; cursor: default; }
 #message { color: var(--ink-soft); }
 #play { min-width: 5.5rem; font-weight: 600; }
-.tempo { margin-left: auto; font-weight: 600; }
+#clock { display: flex; align-items: center; margin-left: auto; padding: 0; border: 0; font-weight: 600; }
+#clock legend { float: left; padding: 0; margin-right: 0.625rem; font-weight: 500; color: var(--ink-soft); }
+#clock:disabled { opacity: 0.45; }
+#clock label { position: relative; }
+#clock input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+#clock span { display: grid; place-items: center; min-height: 2.75rem; padding: 0 0.875rem; background: var(--shade); }
+#clock label:first-of-type span { border-radius: 0.5rem 0 0 0.5rem; }
+#clock label:last-of-type span { border-radius: 0 0.5rem 0.5rem 0; }
+#clock input:checked + span { background: var(--ink); color: var(--ebony); }
+#clock input:focus-visible + span { outline: 3px solid var(--lit); outline-offset: 3px; }
+.tempo { font-weight: 600; }
 #tempo { width: 5.5rem; cursor: text; font-variant-numeric: tabular-nums; }
 
 /* What there is to play, and what is in each */
@@ -323,7 +333,7 @@ footer { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; 
     #chart section { grid-template-columns: 1fr; gap: 0.25rem; }
     .bars { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .bars li { gap: 0.25rem; padding: 0.25rem 0.375rem; font-size: 0.9375rem; font-stretch: 75%; }
-    .tempo { margin-left: 0; }
+    #clock { margin-left: 0; }
     .item { grid-template-columns: minmax(0, 1fr); }
     .lanes li { grid-template-columns: 8.5rem minmax(0, 1fr); }
     .key { font-size: 0.875rem; }

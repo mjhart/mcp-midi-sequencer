@@ -112,3 +112,15 @@ test('listen explains a solo it cannot play', async (t) => {
   }
   await assert.rejects(call('listen', { targetType: 'loop', targetId: piano, solo: [] }));
 });
+
+test('switching the clock source is remembered, and the tempo is then the DAW\'s', async (t) => {
+  const { call, songFile } = await startServer(t);
+  const loop = idIn(await call('create_loop', { instrument: 'piano', length: 384, notes: [note] }));
+  assert.match(await call('set_clock_source', { source: 'daw' }), /Following the DAW's clock/);
+  await assert.rejects(call('set_tempo', { bpm: 90 }), /change the tempo in the DAW/);
+  assert.match(await call('play', { targetType: 'loop', targetId: loop }), /waiting for the user to press play in their DAW/);
+  await new Promise((resolve) => setTimeout(resolve, 600)); // saves are held back briefly
+  assert.equal(JSON.parse(readFileSync(songFile, 'utf8')).clock, 'daw');
+  assert.doesNotMatch(await call('set_clock_source', { source: 'sequencer' }), /Following/);
+  assert.match(await call('play', { targetType: 'loop', targetId: loop }), /Playback: playing/);
+});

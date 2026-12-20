@@ -15,7 +15,12 @@
         <button id="picker" type="button" popovertarget="library"></button>
         <button id="play" type="button">Play</button>
         <p id="message" role="status"></p>
-        <label class="tempo"><input id="tempo" type="number" min="20" max="400" step="1" inputmode="numeric"> bpm</label>
+        <fieldset id="clock">
+            <legend>Clock</legend>
+            <label><input type="radio" name="clock" value="sequencer"><span>Send to DAW</span></label>
+            <label><input type="radio" name="clock" value="daw"><span>Follow DAW</span></label>
+        </fieldset>
+        <label class="tempo"><input id="tempo" type="number" min="20" max="400" step="any" inputmode="numeric"> bpm</label>
     </header>
 
     <div id="library" popover aria-label="Choose what to play"></div>

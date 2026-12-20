@@ -1,5 +1,6 @@
 import { TICKS_PER_BEAT, TargetType, Timeline, applySwing, removeSwing } from './timeline.js';
 import { CLOCKS_PER_BEAT } from './Clock.js';
+import { DawClock } from './DawClock.js';
 import { SongView } from './songView.js';
 
 const TICKS_PER_CLOCK = TICKS_PER_BEAT / CLOCKS_PER_BEAT;
@@ -21,14 +22,19 @@ export interface PlayRequest {
   view?: SongView;
 }
 
+/** Who keeps time: the sequencer, sending its clock to the DAW, or the DAW, sending its clock here. */
+export type ClockSource = 'sequencer' | 'daw';
+
 export interface PlaybackStatus {
-  status: 'stopped' | 'ready' | 'waiting_for_next_bar' | 'playing';
+  status: 'stopped' | 'ready' | 'waiting_for_daw' | 'waiting_for_next_bar' | 'playing';
   targetType?: TargetType;
   targetId?: string;
   loop?: boolean;
   channels: { instrument: string; channel: number; muted: boolean }[];
   bpm: number;
   positionInBeats: number;
+  clock: ClockSource;
+  dawRunning: boolean; // as far as the DAW's clock shows
 }
 
 /** What the jam-along page needs to follow along. */
@@ -51,11 +57,15 @@ interface ActiveNote {
 }
 
 /**
- * Plays a timeline, and leads other apps: it sends MIDI clock all the time, so
- * they know the tempo, and start and stop messages around the music.
+ * Plays a timeline, either leading or following the DAW. To lead, it sends MIDI
+ * clock all the time, so the DAW knows the tempo, and start and stop messages
+ * around the music. To follow, it sends only notes, and the DAW's transport
+ * decides when they sound.
  */
 export class ClockedPlayer {
   private running = false;
+  private source: ClockSource = 'sequencer';
+  private alone = false; // playing on its own clock although it follows the DAW, which isn't playing
   private position = 0; // song position of the next clock, in ticks
   private current: Playing | null = null;
   private next: Playing | null = null;
@@ -70,17 +80,28 @@ export class ClockedPlayer {
   constructor(
     private readonly send: (message: number[]) => void,
     private readonly bpm: () => number,
-    private readonly swingAmount: () => number = () => 0
-  ) {}
+    private readonly swingAmount: () => number = () => 0,
+    private readonly daw: DawClock = new DawClock()
+  ) {
+    daw.onClock = () => this.withDaw() && this.advance();
+    daw.onStart = () => this.source === 'daw' && !this.alone && this.joinDaw();
+    daw.onStop = () => this.source === 'daw' && !this.alone && this.stop();
+  }
+
+  /** Changes who keeps time. Stops first, as the two clocks don't line up. */
+  setClock(source: ClockSource): void {
+    if (source === this.source) return;
+    this.stop();
+    this.source = source;
+    this.position = 0;
+    this.onUpdate('song');
+  }
 
   /** Takes over at the next bar if something is playing. Otherwise gets ready, for start() to play. */
   cue(request: PlayRequest): PlaybackStatus {
     this.assignChannels(request.timeline.notes.map((n) => n.instrument));
     if (this.running) {
-      const bar = request.ticksPerBar;
-      const nextBar = Math.ceil(this.position / bar) * bar;
-      const anchor = Math.ceil(nextBar / TICKS_PER_CLOCK) * TICKS_PER_CLOCK;
-      this.next = { ...request, anchor, cursor: 0 };
+      this.startAtNextBar(request);
     } else {
       this.current = { ...request, anchor: 0, cursor: 0 };
       this.next = null;
@@ -164,7 +185,8 @@ export class ClockedPlayer {
   getJamPosition(): JamPosition {
     const { status, bpm } = this.getStatus();
     let tick: number | null = null;
-    if (this.current && this.position >= this.current.anchor) {
+    if (!this.running) tick = this.current ? 0 : null;
+    else if (this.current && this.position >= this.current.anchor) {
       const { length } = this.current.timeline;
       const played = this.position - this.current.anchor;
       tick = this.current.loop ? played % length : Math.min(played, length);
@@ -172,14 +194,33 @@ export class ClockedPlayer {
     return { status, running: this.running, bpm, tick };
   }
 
-  /** Plays what is ready from the top. The next clock is its first beat. */
+  /**
+   * Plays what is ready from the top. The next clock is its first beat. Following the DAW, it
+   * starts at the DAW's next bar, or if the DAW isn't playing, when it does.
+   */
   start(): PlaybackStatus {
-    if (this.current && !this.running) {
+    if (!this.current || this.running) return this.getStatus();
+    if (this.source === 'daw') {
+      if (!this.daw.running) return this.getStatus();
+      this.position = this.daw.position;
+      this.startAtNextBar(this.current);
+      this.current = null;
+    } else {
       this.rewind();
-      this.running = true;
-      this.send([START]);
-      this.onUpdate('song');
     }
+    this.running = true;
+    this.lead([START]);
+    this.onUpdate('song');
+    return this.getStatus();
+  }
+
+  /** Starts for a recording, which needn't wait for anyone to press play in the DAW. */
+  startRecording(): PlaybackStatus {
+    if (this.source === 'sequencer' || this.daw.running) return this.start();
+    this.rewind();
+    this.alone = true;
+    this.running = true;
+    this.onUpdate('song');
     return this.getStatus();
   }
 
@@ -188,7 +229,8 @@ export class ClockedPlayer {
     const wasRunning = this.running;
     this.running = false;
     this.rewind();
-    if (wasRunning) this.send([STOP]);
+    if (wasRunning) this.lead([STOP]);
+    this.alone = false;
     this.onUpdate('song');
     return this.getStatus();
   }
@@ -209,7 +251,7 @@ export class ClockedPlayer {
     const target = this.next ?? this.current;
     let status: PlaybackStatus['status'];
     if (!target) status = 'stopped';
-    else if (!this.running) status = 'ready';
+    else if (!this.running) status = this.source === 'daw' && !this.daw.running ? 'waiting_for_daw' : 'ready';
     else if (this.next) status = 'waiting_for_next_bar';
     else status = 'playing';
     return {
@@ -220,14 +262,52 @@ export class ClockedPlayer {
         channel: channel + 1,
         muted: this.muted.has(instrument)
       })).sort((a, b) => a.channel - b.channel),
-      bpm: this.bpm(),
-      positionInBeats: this.position / TICKS_PER_BEAT
+      bpm: this.tempo(),
+      positionInBeats: this.position / TICKS_PER_BEAT,
+      clock: this.source,
+      dawRunning: this.daw.running
     };
   }
 
-  /** Moves on by one MIDI clock. Called steadily, whether or not anything is playing. */
+  /** One beat of the sequencer's own MIDI clock. Called steadily, whether or not anything is playing. */
   tick(): void {
-    this.send([CLOCK]);
+    this.lead([CLOCK]);
+    if (this.source === 'sequencer' || this.alone) this.advance();
+  }
+
+  private withDaw(): boolean {
+    return this.source === 'daw' && !this.alone && this.daw.running;
+  }
+
+  private tempo(): number {
+    return (this.withDaw() && this.daw.bpm()) || this.bpm();
+  }
+
+  /** Sends a message that only whoever leads should send. */
+  private lead(message: number[]): void {
+    if (this.source === 'sequencer') this.send(message);
+  }
+
+  /** The DAW started, or jumped. Plays the same place in the song. */
+  private joinDaw(): void {
+    this.rewind();
+    this.position = this.daw.position;
+    if (this.current) {
+      this.current.cursor = removeSwing(this.position, this.swingAmount());
+      this.running = true;
+    }
+    this.onUpdate('song');
+  }
+
+  private startAtNextBar(request: PlayRequest): void {
+    const bar = request.ticksPerBar;
+    const nextBar = Math.ceil(this.position / bar) * bar;
+    const anchor = Math.ceil(nextBar / TICKS_PER_CLOCK) * TICKS_PER_CLOCK;
+    this.next = { ...request, anchor, cursor: 0 };
+  }
+
+  /** Moves on by one clock, whoever's it is. */
+  private advance(): void {
     if (!this.running) return;
 
     this.flushPending();
@@ -280,7 +360,7 @@ export class ClockedPlayer {
     const isOn = (message: number[]) => ((message[0] & 0xf0) === NOTE_ON ? 1 : 0);
     events.sort((a, b) => a.at - b.at || isOn(a.message) - isOn(b.message));
 
-    const msPerTick = 60_000 / (this.bpm() * TICKS_PER_BEAT);
+    const msPerTick = 60_000 / (this.tempo() * TICKS_PER_BEAT);
     for (const { at, message } of events) {
       const delay = (applySwing(at, swing) - from) * msPerTick;
       if (delay < 1 && this.pending.length === 0) this.send(message);

@@ -1,7 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MusicSequencerService } from "./services/MusicSequencerService.js";
 import { Clock } from "./services/Clock.js";
-import { ClockedPlayer } from "./services/ClockedPlayer.js";
+import { ClockSource, ClockedPlayer } from "./services/ClockedPlayer.js";
+import { DawClock } from "./services/DawClock.js";
 import { MidiPort } from "./services/MidiPort.js";
 import { TargetType, buildTimeline, ticksPerBar } from "./services/timeline.js";
 import { buildSongView } from "./services/songView.js";
@@ -24,10 +25,12 @@ const RECORDINGS = path.join(path.dirname(SONG_FILE), 'recordings');
 const musicSequencer = new MusicSequencerService();
 const MIDI_PORT_NAME = process.env.MIDI_PORT_NAME || "MCP Sequencer";
 const midiPort = new MidiPort();
+const dawClock = new DawClock();
 const player = new ClockedPlayer(
   (message) => midiPort.send(message),
   () => musicSequencer.getFullState().tempo.bpm,
-  () => musicSequencer.getFullState().swing.swingAmount
+  () => musicSequencer.getFullState().swing.swingAmount,
+  dawClock
 );
 const clock = new Clock(() => musicSequencer.getFullState().tempo.bpm, () => player.tick());
 const getState = () => ({ ...musicSequencer.getFullState(), playback: player.getStatus() });
@@ -62,9 +65,28 @@ const cue = (targetType: TargetType, targetId: string, loop = targetType !== 'ar
 const setTempo = (bpm: number) => {
   // A recording is timed in advance, so its tempo can't move.
   if (listener.isPlaying()) throw new Error("Claude is recording. Change the tempo once it has finished");
+  if (player.getStatus().clock === 'daw') throw new Error("The sequencer is following the DAW's clock, so change the tempo in the DAW");
   const tempo = musicSequencer.setTempo({ bpm });
   player.onUpdate('song');
   return tempo;
+};
+
+const setClock = (source: ClockSource) => {
+  if (listener.isPlaying()) throw new Error("Claude is recording. Change the clock once it has finished");
+  keepDawTempo();
+  player.setClock(source);
+  return player.getStatus();
+};
+
+/** Carries on at the DAW's tempo once its clock is no longer there to follow. */
+const keepDawTempo = () => {
+  const bpm = player.getStatus().clock === 'daw' ? dawClock.steadyBpm() : null;
+  if (bpm && bpm >= MIN_BPM && bpm <= MAX_BPM) musicSequencer.setTempo({ bpm });
+};
+const stopWithDaw = dawClock.onStop;
+dawClock.onStop = () => {
+  if (!listener.isPlaying()) keepDawTempo(); // a recording may be on its own clock, at a tempo that can't move
+  stopWithDaw();
 };
 
 /** Saves a loop and gives its instrument a MIDI channel, so its channel is known before it is played. */
@@ -227,13 +249,15 @@ const getServer = () => {
   });
 
   const PlaybackStatusSchema = z.object({
-    status: z.enum(['stopped', 'ready', 'waiting_for_next_bar', 'playing']),
+    status: z.enum(['stopped', 'ready', 'waiting_for_daw', 'waiting_for_next_bar', 'playing']),
     targetType: z.enum(['loop', 'scene', 'arrangement']).optional(),
     targetId: z.string().optional(),
     loop: z.boolean().optional(),
     channels: z.array(z.object({ instrument: z.string(), channel: z.number(), muted: z.boolean() })),
     bpm: z.number(),
-    positionInBeats: z.number()
+    positionInBeats: z.number(),
+    clock: z.enum(['sequencer', 'daw']),
+    dawRunning: z.boolean()
   });
 
   // Full state schema
@@ -413,13 +437,26 @@ const getServer = () => {
   server.registerTool(
     "set_tempo",
     {
-      description: "Sets the tempo in BPM, straight away if the sequencer is playing. Ableton Live follows it when set to sync to the sequencer.",
+      description: "Sets the tempo in BPM, straight away if the sequencer is playing. Ableton Live follows it when set to sync to the sequencer. Not available while the sequencer follows the DAW's clock, as the tempo is then set there.",
       inputSchema: TempoSettingsSchema.shape,
       outputSchema: TempoSettingsSchema.shape
     },
     async (params) => {
       const tempo = setTempo(params.bpm);
       return reply(`Tempo is now ${tempo.bpm} BPM`, tempo);
+    }
+  );
+
+  server.registerTool(
+    "set_clock_source",
+    {
+      description: "Chooses who keeps time. \"sequencer\": the sequencer sends MIDI clock, so it sets the tempo, and play and stop work at once. \"daw\": the sequencer follows the MIDI clock from the user's DAW, so the tempo is set there and the music plays when the user presses play there. Stops playback. Only change it if the user asks, as their DAW needs a matching change: in Ableton Live, EXT on to follow the sequencer, or EXT off, with Sync on for the \"MCP Sequencer\" output, to lead it. Tell them so.",
+      inputSchema: z.object({ source: z.enum(['sequencer', 'daw']) }).shape,
+      outputSchema: PlaybackStatusSchema.shape
+    },
+    async ({ source }) => {
+      const playback = setClock(source);
+      return reply(describe.playbackText(playback, musicSequencer.getFullState()), playback);
     }
   );
 
@@ -440,7 +477,7 @@ const getServer = () => {
   server.registerTool(
     "play",
     {
-      description: "Plays a loop, scene or arrangement for the user to hear. " + NEEDS_SETUP + " To check your own work, call listen_audio if you can hear audio, or listen if you can't, without play before it: they play the music themselves and report back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. Later edits to a scene or arrangement are heard after calling play again.",
+      description: "Plays a loop, scene or arrangement for the user to hear. " + NEEDS_SETUP + " To check your own work, call listen_audio if you can hear audio, or listen if you can't, without play before it: they play the music themselves and report back. Sends notes to the \"MCP Sequencer\" MIDI port, at the tempo from set_tempo, and starts Ableton Live along with it if Live is set to sync to the sequencer. Starts at once, or at the next bar if something is already playing, which it replaces. If the sequencer follows the DAW's clock (see set_clock_source) and the DAW isn't playing, it waits for the user to press play there, so tell them. Later edits to a scene or arrangement are heard after calling play again.",
       inputSchema: PlayParamsSchema.shape,
       outputSchema: PlaybackStatusSchema.shape
     },
@@ -563,7 +600,7 @@ const listeners = new Set<Response>();
 const broadcast = (event: string, data: unknown) => {
   for (const res of listeners) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 };
-const getSong = () => ({ ...player.getSongs(), channels: player.getStatus().channels, position: player.getJamPosition(), take: listener.getTake() });
+const getSong = () => ({ ...player.getSongs(), channels: player.getStatus().channels, clock: player.getStatus().clock, dawRunning: dawClock.running, position: player.getJamPosition(), take: listener.getTake() });
 const getLibrary = () => buildLibrary(musicSequencer.getFullState());
 let lastLibrary = '[]';
 const sendLibrary = () => {
@@ -614,6 +651,7 @@ command('/api/start', z.object({}), () => {
   player.start();
 });
 command('/api/tempo', z.object({ bpm: z.number().min(MIN_BPM).max(MAX_BPM) }), ({ bpm }) => setTempo(bpm));
+command('/api/clock', z.object({ source: z.enum(['sequencer', 'daw']) }), ({ source }) => setClock(source));
 command('/api/stop', z.object({}), () => stop());
 command('/api/mute', z.object({ instrument: z.string(), muted: z.boolean() }), ({ instrument, muted }) =>
   player.setMuted(instrument, muted)
@@ -624,12 +662,13 @@ const songFile = new SongFile(SONG_FILE, (): SavedSong => {
   const { muted } = player.getFeel();
   const { targetType, targetId, loop } = player.getStatus();
   const ready = targetType && targetId && !listener.isPlaying() ? { targetType, targetId, loop: Boolean(loop) } : null;
-  return { version: 1, ...musicSequencer.getFullState(), instruments: player.getInstruments(), muted, ready };
+  return { version: 1, ...musicSequencer.getFullState(), instruments: player.getInstruments(), muted, ready, clock: player.getStatus().clock };
 });
 const saved = songFile.load();
 if (saved) {
   musicSequencer.restore(saved);
   player.restore(saved.instruments, saved.muted);
+  player.setClock(saved.clock ?? 'sequencer');
   try {
     if (saved.ready) player.cue(buildRequest(saved.ready.targetType, saved.ready.targetId, saved.ready.loop));
   } catch (error) {
@@ -641,8 +680,9 @@ app.listen(port, (error) => {
   if (error) throw error;
   console.log(`HTTP server listening on http://localhost:${port}`);
   try {
-    midiPort.open(MIDI_PORT_NAME);
+    midiPort.open(MIDI_PORT_NAME, (message) => dawClock.receive(message));
     clock.start();
+    setInterval(() => dawClock.check(), 250).unref();
     console.log(`MIDI port "${MIDI_PORT_NAME}" is open`);
   } catch (midiError) {
     console.error('Could not open the MIDI port, so playback is unavailable:', midiError);

@@ -4,7 +4,7 @@ const TICKS_PER_BEAT = 96; // quarter notes, as the tempo counts them
 const GROUNDS = 5;
 const $ = (id) => document.getElementById(id);
 
-let song = { current: null, next: null, channels: [], position: null, take: null };
+let song = { current: null, next: null, channels: [], clock: 'sequencer', dawRunning: false, position: null, take: null };
 let library = [];
 let connected = false;
 let problem = '';
@@ -236,32 +236,39 @@ function takeMessage(tick) {
   return `Recording ${title}, bar ${Math.min(Math.floor(tick / ticksPerBar) + 1, bars)} of ${bars}`;
 }
 
+const waitingForDaw = () => song.clock === 'daw' && !song.dawRunning && !song.position?.running;
+
 function statusMessage() {
   if (!connected) return 'Reconnecting to the sequencer';
   if (problem) return problem;
   if (song.next) return `${song.next.title} starts at the next bar`;
+  if (waitingForDaw() && !song.take) return 'Press play in your DAW to start. In Ableton, EXT must be off.';
   return '';
 }
 
 function draw() {
   requestAnimationFrame(draw);
   // Just before recording, show how the part coming up begins.
-  const view = song.current ?? song.take?.song;
+  const view = song.current ?? song.take?.song ?? song.next;
   const running = Boolean(song.position?.running);
   const recording = Boolean(song.take) && song.take.stage === 'recording';
 
   once('message', statusMessage(), () => { $('message').textContent = statusMessage(); });
-  once('tempo', [bpm, recording], () => {
+  once('clock', [song.clock, recording], () => {
+    for (const input of document.querySelectorAll('#clock input')) input.checked = input.value === song.clock;
+    $('clock').disabled = recording;
+  });
+  once('tempo', [bpm, recording, song.clock], () => {
     if (document.activeElement !== $('tempo')) $('tempo').value = bpm ?? '';
-    $('tempo').disabled = recording;
+    $('tempo').disabled = recording || song.clock === 'daw'; // then the DAW sets it
   });
 
   const selected = song.next ?? song.current ?? (recording ? song.take.song : null);
-  once('picker', [library, recording, running, selected?.targetType, selected?.targetId, selected?.title], () => {
+  once('picker', [library, recording, running, waitingForDaw(), selected?.targetType, selected?.targetId, selected?.title], () => {
     $('picker').textContent = selected ? selected.title : library.length ? 'Choose something to play' : 'Nothing to play yet';
     $('picker').disabled = recording || library.length === 0;
     if ($('picker').disabled) $('library').hidePopover();
-    $('play').disabled = !selected;
+    $('play').disabled = !recording && (!selected || waitingForDaw());
     $('play').textContent = recording ? 'Cancel recording' : running ? 'Stop' : 'Play';
   });
   once('library', [library, song.channels.map((c) => [c.instrument, c.channel])], drawLibrary);
@@ -379,9 +386,14 @@ const togglePlay = () => send(song.position?.running || song.take?.stage === 're
 $('play').addEventListener('click', togglePlay);
 document.addEventListener('keydown', (e) => {
   // Space plays and stops, unless it is already doing something to the focused control.
-  if (e.code !== 'Space' || e.repeat || e.target.closest('button, input') || $('play').disabled) return;
+  if (e.code !== 'Space' || e.repeat || e.target.closest('button, input:not([type="radio"])') || $('play').disabled) return;
   e.preventDefault();
   togglePlay();
+});
+
+$('clock').addEventListener('change', async (e) => {
+  await send('/api/clock', { source: e.target.value });
+  delete drawn.clock; // put it back if that was refused
 });
 
 $('tempo').addEventListener('change', () => {

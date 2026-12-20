@@ -3,6 +3,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { FullState } from '../types.js';
+import { ClockSource } from './ClockedPlayer.js';
 import { TargetType } from './timeline.js';
 
 const SAVE_DELAY_MS = 300;
@@ -12,6 +13,7 @@ export interface SavedSong extends FullState {
   instruments: string[]; // in MIDI channel order, with '' for a free channel
   muted: string[];
   ready: { targetType: TargetType; targetId: string; loop: boolean } | null;
+  clock?: ClockSource; // missing in older files, when the sequencer always led
 }
 
 // Enough to know the file is ours and whole; the rest was checked when it was made.
@@ -25,7 +27,8 @@ const SavedSongSchema = z.looseObject({
   tempo: z.object({ bpm: z.number() }),
   instruments: z.array(z.string()),
   muted: z.array(z.string()),
-  ready: z.object({ targetType: z.enum(['loop', 'scene', 'arrangement']), targetId: z.string(), loop: z.boolean() }).nullable()
+  ready: z.object({ targetType: z.enum(['loop', 'scene', 'arrangement']), targetId: z.string(), loop: z.boolean() }).nullable(),
+  clock: z.enum(['sequencer', 'daw']).optional()
 });
 
 /** Keeps everything written so far in one JSON file. */

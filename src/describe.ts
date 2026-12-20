@@ -51,11 +51,11 @@ export function arrangementLine(arrangement: Arrangement, state: Named): string 
 }
 
 export function playbackText(playback: PlaybackStatus, state: Named): string {
-  const { status, targetType, targetId, loop, bpm, channels } = playback;
+  const { status, targetType, targetId, loop, bpm, channels, clock } = playback;
   const what = targetType && targetId ? ` ${targetType} ${nameOf(targetType, targetId, state)} ${targetId}${loop ? ', looping' : ', once'}` : '';
-  const label = status === 'ready' ? 'stopped, ready to play' : status.replace(/_/g, ' ');
+  const label = status === 'ready' ? 'stopped, ready to play' : status === 'waiting_for_daw' ? 'waiting for the user to press play in their DAW,' : status.replace(/_/g, ' ');
   const list = channels.map((c) => `${c.channel} ${c.instrument}${c.muted ? ' (muted)' : ''}`);
-  return `Playback: ${label}${what}, ${bpm} BPM\nMIDI channels the sequencer sends on (only the user knows what their DAW has on each): ${list.join(', ') || 'none in use'}`;
+  return `Playback: ${label}${what}, ${bpm} BPM${clock === 'daw' ? "\nFollowing the DAW's clock, so its tempo and transport are in charge" : ''}\nMIDI channels the sequencer sends on (only the user knows what their DAW has on each): ${list.join(', ') || 'none in use'}`;
 }
 
 export function stateText(state: Omit<FullState, 'loops'> & { loops: LoopSummary[]; playback: PlaybackStatus }): string {

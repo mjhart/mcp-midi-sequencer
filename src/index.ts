@@ -8,6 +8,7 @@ import { TargetType, buildTimeline, ticksPerBar } from "./services/timeline.js";
 import { buildSongView } from "./services/songView.js";
 import { buildLibrary } from "./services/library.js";
 import { Listener, PositionPoint } from "./listen/listen.js";
+import { clientFolder } from "./listen/audio.js";
 import { SavedSong, SongFile } from "./services/SongFile.js";
 import * as describe from "./describe.js";
 import { Loop } from "./types.js";
@@ -538,11 +539,16 @@ const getServer = () => {
   server.registerTool(
     "listen_audio",
     {
-      description: "The best way to check your work if you can hear audio: you get the sound itself, in the reply and as a file you can open, so you can judge what measurements miss, such as groove, tone, balance, wrong notes and whether it sounds good. Choose it over listen whenever your model accepts audio, and listen again after each change. If you can't hear audio, use listen, which describes the sound. " + NEEDS_SETUP + LISTENING + " Returns a mono WAV, with the time each bar starts and the full path of a saved copy. If your client drops the audio from the reply, open the saved copy instead; the last 20 are kept. It can't show stereo width or the very highest frequencies, and has no exact levels, so follow up with listen for those." + ABOUT_LISTENING,
-      inputSchema: ListenParams
+      description: "The best way to check your work if you can hear audio: you get the sound itself, in the reply and as a file you can open, so you can judge what measurements miss, such as groove, tone, balance, wrong notes and whether it sounds good. Choose it over listen whenever your model accepts audio, and listen again after each change. If you can't hear audio, use listen, which describes the sound. " + NEEDS_SETUP + LISTENING + " Returns a mono WAV, with the time each bar starts and the full path of a saved copy. If your client drops the audio from the reply, open the saved copy instead. Give saveTo to choose its folder, such as one you can read or the user's project; otherwise it goes in the sequencer's own folder, which keeps the last 20. It can't show stereo width or the very highest frequencies, and has no exact levels, so follow up with listen for those." + ABOUT_LISTENING,
+      inputSchema: {
+        ...ListenParams,
+        saveTo: z.string().min(1).optional().describe("The full path of a folder on the computer running the sequencer to save the WAV in, such as \"/Users/you/Music/takes\". \"~\" means the home folder. Created if it doesn't exist. Nothing in it is ever deleted. Leave it out to use the sequencer's own recordings folder.")
+      }
     },
-    async (params, { signal }) => {
-      const { text, audio } = await listener.getAudio(listenRequest(params, signal), RECORDINGS);
+    async ({ saveTo, ...params }, { signal }) => {
+      // Checked first, so a bad folder doesn't cost a take.
+      const where = saveTo ? { folder: await clientFolder(saveTo), prune: false } : { folder: RECORDINGS, prune: true };
+      const { text, audio } = await listener.getAudio(listenRequest(params, signal), where);
       return { content: [{ type: "text", text }, { type: "audio", data: audio.toString('base64'), mimeType: "audio/wav" }] };
     }
   );

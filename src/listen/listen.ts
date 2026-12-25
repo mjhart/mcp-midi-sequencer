@@ -128,7 +128,7 @@ export class Listener {
   }
 
   /** Gives the sound itself, as a WAV file that is also saved in a folder, and where its bars fall. */
-  async getAudio(request: ListenRequest, saveTo: string): Promise<{ text: string; audio: Buffer }> {
+  async getAudio(request: ListenRequest, saveTo: { folder: string; prune: boolean }): Promise<{ text: string; audio: Buffer }> {
     const { played, result } = await this.hear(request, async ({ samples, channels, rate, bars }, folder) => {
       const seconds = samples.length / channels / rate;
       const silent = samples.every((s) => Math.abs(s) < SILENCE);
@@ -141,7 +141,7 @@ export class Listener {
       const audio = await compactWav(samples, channels, rate, folder);
       const solo = this.take?.solo ?? [];
       const name = [request.song.view.title, ...(solo.length ? [`${solo.join(', ')} only`] : [])].join(', ');
-      const saved = await saveRecording(audio, name, saveTo).then(
+      const saved = await saveRecording(audio, name, saveTo.folder, saveTo.prune).then(
         (file) => `The same audio is saved at: ${file}\nIf you can't hear the audio in this reply, open that file if you can hear audio files. Otherwise use listen, which describes the sound.`,
         (error) => `The audio could not be saved to a file (${error instanceof Error ? error.message : error}), so it is only in this reply.`
       );

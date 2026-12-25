@@ -64,7 +64,7 @@ The `listen` tool plays part of the song once, records Ableton's output while it
 npm run build:native
 ```
 
-The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton. `listen` deletes its recording once it has been analysed. `listen_audio` also saves each one in `data/recordings`, for clients that don't pass audio on to the model, and keeps the last 20. The web page shows a red banner while it is recording.
+The first time it records, macOS may ask to let "MCP Sequencer capture" record audio. It only records Ableton. `listen` deletes its recording once it has been analysed. `listen_audio` also saves each one in `data/recordings`, for clients that don't pass audio on to the model, and keeps the last 20. A client can pass `saveTo` with the full path of another folder instead, which is created if needed and never cleared out. The web page shows a red banner while it is recording.
 
 ## Saved songs
 

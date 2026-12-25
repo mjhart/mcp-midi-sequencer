@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { analyze } from './analyze.js';
-import { compactWav, saveRecording } from './audio.js';
+import { clientFolder, compactWav, saveRecording } from './audio.js';
 import { fft, loudness, spectra } from './dsp.js';
 import { PositionPoint, Playing, firstBars, lineUp, soloChannels } from './listen.js';
 import { buildSongView } from '../services/songView.js';
@@ -166,4 +166,18 @@ test('saves recordings under safe names, and deletes only its own old ones', asy
   const left = readdirSync(recordings);
   assert.equal(left.length, 21);
   for (const kept of ['mine.wav', path.basename(first), path.basename(latest)]) assert.ok(left.includes(kept), kept);
+});
+
+test('saves into a folder a client chose without deleting anything there', async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'mcp-sequencer-test-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const chosen = await clientFolder(path.join(folder, 'takes', 'new'));
+  assert.equal(chosen, path.join(folder, 'takes', 'new'));
+  for (let i = 10; i < 35; i++) writeFileSync(path.join(chosen, `2020-01-01_00.00.00.0${i}_old.wav`), '');
+  await saveRecording(Buffer.from('two'), 'take', chosen, false);
+  assert.equal(readdirSync(chosen).length, 26);
+  assert.equal(await clientFolder('~'), homedir());
+  await assert.rejects(clientFolder('takes'), /must be a full path/);
+  writeFileSync(path.join(folder, 'a-file'), '');
+  await assert.rejects(clientFolder(path.join(folder, 'a-file')), /not a folder/);
 });
